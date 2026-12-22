@@ -2,6 +2,8 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using RemoteDesk.Common;
 using RemoteDesk.Controls;
 using RemoteDesk.Host;
@@ -47,6 +49,10 @@ internal sealed class MainForm : Form, IHostUi
     private readonly LanDiscovery _discovery;
     private readonly HostServer _server;
     private SignalingClient? _signalingClient;
+    private readonly object _updateNoticeLock = new();
+    private SignalingUpdateNotice? _pendingUpdateNotice;
+    private string _lastNotifiedUpdateKey = "";
+    private bool _updateDialogOpen;
 
     // ---------------- 1. 頂部區域 (AppHeader / Custom Window Chrome - 規格 4.3) ----------------
     private Panel _pnlHeader = null!;
@@ -185,8 +191,17 @@ internal sealed class MainForm : Form, IHostUi
     private SessionTabItem? _currentSession;
     private KeyboardHook? _keyboardHook;
     private bool _clipboardUpdating;
+    private byte[]? _lastRemoteClipboardSha256;
+    private byte[]? _lastSentClipboardSha256;
     private NotifyIcon? _trayIcon;
     private bool _forceClose;
+    private string? _lastBadgeText;
+    private Color _lastBadgeColor;
+    private string? _lastBadgeTip;
+    private bool _titleTooltipCleared;
+    private CancellationTokenSource? _signalingInitCts;
+    private long _signalingInitEpoch;
+    private readonly object _signalingInitLock = new();
 
     // 全螢幕切換暫存
     private bool _isFullscreen;
@@ -213,10 +228,33 @@ internal sealed class MainForm : Form, IHostUi
     }
 
     private System.Windows.Forms.Timer? _deviceRefreshTimer;
+    private System.Windows.Forms.Timer? _coalesceRefreshTimer;
     private readonly DeviceOnlineStatusTracker _statusTracker = new();
     private CancellationTokenSource _statusPollCts = new();
     private DateTime _lastRemoteStatusPollUtc = DateTime.MinValue;
     private int _remotePollInFlight;
+
+    private void ScheduleDeviceCardsRefresh()
+    {
+        if (IsDisposed || Disposing || !IsHandleCreated) return;
+        void EnsureTimer()
+        {
+            if (IsDisposed) return;
+            if (_coalesceRefreshTimer == null)
+            {
+                _coalesceRefreshTimer = new System.Windows.Forms.Timer { Interval = 200 };
+                _coalesceRefreshTimer.Tick += (_, _) =>
+                {
+                    _coalesceRefreshTimer?.Stop();
+                    if (!IsDisposed && _pnlHomeView.Visible) RefreshDeviceCards();
+                };
+            }
+            _coalesceRefreshTimer.Stop();
+            _coalesceRefreshTimer.Start();
+        }
+        if (InvokeRequired) BeginInvoke(EnsureTimer);
+        else EnsureTimer();
+    }
 
     protected override void OnLoad(EventArgs e)
     {
@@ -226,7 +264,7 @@ internal sealed class MainForm : Form, IHostUi
         _discovery.DeviceUpdated += d =>
         {
             _statusTracker.OnLanDeviceUpdated(d);
-            BeginInvoke(() => { if (!IsDisposed) RefreshDeviceCards(); });
+            ScheduleDeviceCardsRefresh();
         };
 
         _deviceRefreshTimer = new System.Windows.Forms.Timer { Interval = 5000 };
@@ -270,6 +308,22 @@ internal sealed class MainForm : Form, IHostUi
         UpdateLocalNetworkInfo();
         RefreshDeviceCards();
         UpdateHeaderLayout();
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+
+        SignalingUpdateNotice? queued;
+        lock (_updateNoticeLock)
+        {
+            queued = _pendingUpdateNotice;
+            _pendingUpdateNotice = null;
+        }
+        if (queued != null)
+        {
+            ShowUpdateNoticeOnUiThread(queued);
+        }
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -424,7 +478,15 @@ internal sealed class MainForm : Form, IHostUi
                     {
                         var text = Clipboard.GetText();
                         if (!string.IsNullOrEmpty(text))
-                            _currentSession.Session.SendClipboard(text);
+                        {
+                            var hash = ComputeClipboardSha256(text);
+                            if (!HashEquals(Volatile.Read(ref _lastRemoteClipboardSha256), hash) &&
+                                !HashEquals(_lastSentClipboardSha256, hash))
+                            {
+                                _lastSentClipboardSha256 = hash;
+                                _currentSession.Session.SendClipboard(text);
+                            }
+                        }
                     }
                 }
                 catch { }
@@ -1509,10 +1571,30 @@ internal sealed class MainForm : Form, IHostUi
             : Math.Max(0, item.Session.CurrentRttMs);
 
         // 僅對使用者顯示延遲數值；解析度、FPS、頻寬、傳輸模式與品質統計只寫入系統 Log
-        _lblSessionStatusBadge.Text = $"● {displayRtt}ms";
-        _lblSessionStatusBadge.ForeColor = displayRtt < 50 ? Theme.Success : (displayRtt < 100 ? Theme.Warning : Theme.Danger);
-        _sessionToolTip.SetToolTip(_lblSessionStatusBadge, $"目前連線延遲：{displayRtt} ms");
-        _sessionToolTip.SetToolTip(_lblSessionTitle, string.Empty);
+        string badgeText = $"● {displayRtt}ms";
+        Color badgeColor = displayRtt < 50 ? Theme.Success : (displayRtt < 100 ? Theme.Warning : Theme.Danger);
+        string badgeTip = $"目前連線延遲：{displayRtt} ms";
+
+        if (!string.Equals(_lastBadgeText, badgeText, StringComparison.Ordinal))
+        {
+            _lastBadgeText = badgeText;
+            _lblSessionStatusBadge.Text = badgeText;
+        }
+        if (_lastBadgeColor != badgeColor)
+        {
+            _lastBadgeColor = badgeColor;
+            _lblSessionStatusBadge.ForeColor = badgeColor;
+        }
+        if (!string.Equals(_lastBadgeTip, badgeTip, StringComparison.Ordinal))
+        {
+            _lastBadgeTip = badgeTip;
+            _sessionToolTip.SetToolTip(_lblSessionStatusBadge, badgeTip);
+        }
+        if (!_titleTooltipCleared)
+        {
+            _titleTooltipCleared = true;
+            _sessionToolTip.SetToolTip(_lblSessionTitle, string.Empty);
+        }
     }
 
     private void UpdateRemoteControlsBar(SessionTabItem item)
@@ -1709,36 +1791,88 @@ internal sealed class MainForm : Form, IHostUi
 
     private void InitSignalingClient()
     {
-        _signalingClient?.Dispose();
-        _signalingClient = null;
-        if (!string.IsNullOrWhiteSpace(_hostConfig.SignalingServerUrl))
+        SignalingClient? prevClient;
+        CancellationTokenSource? prevCts;
+        SignalingClient? newClient = null;
+        CancellationTokenSource? newCts = null;
+        long epoch;
+
+        lock (_signalingInitLock)
         {
-            _signalingClient = new SignalingClient(_hostConfig.SignalingServerUrl, _server.Identity)
+            epoch = Interlocked.Increment(ref _signalingInitEpoch);
+            prevCts = Interlocked.Exchange(ref _signalingInitCts, null);
+            prevClient = Interlocked.Exchange(ref _signalingClient, null);
+
+            if (!string.IsNullOrWhiteSpace(_hostConfig.SignalingServerUrl))
             {
-                TcpPort = _hostConfig.TcpPort
-            };
+                newCts = new CancellationTokenSource();
+                newClient = new SignalingClient(_hostConfig.SignalingServerUrl, _server.Identity)
+                {
+                    TcpPort = _hostConfig.TcpPort
+                };
+                newClient.UpdateNoticeReceived += OnSignalingUpdateNoticeReceived;
+                _signalingInitCts = newCts;
+                _signalingClient = newClient;
+            }
+            else
+            {
+                _server.SetSignalingClient(null);
+            }
+        }
+
+        if (prevCts != null)
+        {
+            try { prevCts.Cancel(); } catch { }
+            try { prevCts.Dispose(); } catch { }
+        }
+        prevClient?.Dispose();
+
+        if (newClient != null && newCts != null)
+        {
+            var ct = newCts.Token;
+            var client = newClient;
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    bool registered = await _signalingClient.RegisterAsync().ConfigureAwait(false);
-                    if (!registered)
+                    if (ct.IsCancellationRequested || Volatile.Read(ref _signalingInitEpoch) != epoch || IsDisposed)
+                        return;
+
+                    await client.CheckServerVersionAsync(ct).ConfigureAwait(false);
+
+                    if (ct.IsCancellationRequested || Volatile.Read(ref _signalingInitEpoch) != epoch || IsDisposed)
+                        return;
+
+                    bool registered = await client.RegisterAsync(ct).ConfigureAwait(false);
+                    if (!registered && client.LastUpgradeNotice?.IsMandatory != true)
                     {
-                        await Task.Delay(1500).ConfigureAwait(false);
-                        await _signalingClient.RegisterAsync().ConfigureAwait(false);
+                        await Task.Delay(1500, ct).ConfigureAwait(false);
+                        if (ct.IsCancellationRequested || Volatile.Read(ref _signalingInitEpoch) != epoch || IsDisposed)
+                            return;
+                        await client.RegisterAsync(ct).ConfigureAwait(false);
                     }
-                    _signalingClient.StartHeartbeatLoop();
-                    _server.SetSignalingClient(_signalingClient);
+
+                    lock (_signalingInitLock)
+                    {
+                        if (ct.IsCancellationRequested ||
+                            Volatile.Read(ref _signalingInitEpoch) != epoch ||
+                            !ReferenceEquals(_signalingClient, client) ||
+                            IsDisposed)
+                        {
+                            return;
+                        }
+
+                        client.StartHeartbeatLoop();
+                        _server.SetSignalingClient(client);
+                    }
                 }
+                catch (OperationCanceledException) { }
+                catch (ObjectDisposedException) { }
                 catch (Exception ex)
                 {
                     Log.Warn($"無法註冊至 Signaling Server: {ex.Message}");
                 }
-            });
-        }
-        else
-        {
-            _server.SetSignalingClient(null);
+            }, ct);
         }
 
         TriggerRemoteStatusRefreshIfDue(TimeSpan.Zero);
@@ -1767,11 +1901,24 @@ internal sealed class MainForm : Form, IHostUi
     internal ViewerConfig ViewerConfigForTest => _viewerConfig;
     internal void SetSignalingClientForTest(SignalingClient? client)
     {
-        if (!ReferenceEquals(_signalingClient, client))
+        CancellationTokenSource? prevCts;
+        SignalingClient? prevClient = null;
+        lock (_signalingInitLock)
         {
-            _signalingClient?.Dispose();
-            _signalingClient = client;
+            Interlocked.Increment(ref _signalingInitEpoch);
+            prevCts = Interlocked.Exchange(ref _signalingInitCts, null);
+            if (!ReferenceEquals(_signalingClient, client))
+            {
+                prevClient = _signalingClient;
+                _signalingClient = client;
+            }
         }
+        if (prevCts != null)
+        {
+            try { prevCts.Cancel(); } catch { }
+            try { prevCts.Dispose(); } catch { }
+        }
+        prevClient?.Dispose();
     }
     internal void RefreshDeviceCardsForTest() => RefreshDeviceCards();
     internal IReadOnlyList<DeviceThumbnailCard> GetVisibleDeviceCardsForTest() =>
@@ -1808,7 +1955,19 @@ internal sealed class MainForm : Form, IHostUi
 
     private void TriggerRemoteStatusRefreshIfDue(TimeSpan minInterval)
     {
-        if (IsDisposed || _statusPollCts.IsCancellationRequested) return;
+        if (Volatile.Read(ref _ownedResourcesDisposed) != 0 || IsDisposed || Disposing) return;
+        bool cancelRequested;
+        CancellationToken ct;
+        try
+        {
+            cancelRequested = _statusPollCts.IsCancellationRequested;
+            if (cancelRequested) return;
+            ct = _statusPollCts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
 
         DateTime nowUtc = DateTime.UtcNow;
         if (nowUtc - _lastRemoteStatusPollUtc < minInterval) return;
@@ -1821,7 +1980,6 @@ internal sealed class MainForm : Form, IHostUi
         _lastRemoteStatusPollUtc = nowUtc;
 
         var lanDevices = _discovery.Devices;
-        var ct = _statusPollCts.Token;
 
         _ = Task.Run(async () =>
         {
@@ -2278,17 +2436,20 @@ internal sealed class MainForm : Form, IHostUi
                 tabItem.Monitors = new List<MonitorInfo>(session.Monitors);
             }
 
-            session.CursorShapeChanged += cur => BeginInvoke(() => canvas.Cursor = cur ?? Cursors.Default);
+            session.CursorShapeChanged += cur => BeginInvoke(() => canvas.SetRemoteCursor(cur));
             session.ImeStateReceived += state => imeClient.OnRemoteImeStateReceived(state);
             session.CaretReceived += (cx, cy, ch) => imeClient.UpdateCaretPosition(cx, cy, ch);
             session.ClipboardReceived += text =>
             {
                 if (string.IsNullOrEmpty(text) || !_viewerConfig.SyncClipboard) return;
+                var hash = ComputeClipboardSha256(text);
+                Volatile.Write(ref _lastRemoteClipboardSha256, hash);
                 BeginInvoke(() =>
                 {
                     try
                     {
                         _clipboardUpdating = true;
+                        _lastRemoteClipboardSha256 = hash;
                         Clipboard.SetText(text);
                     }
                     catch { }
@@ -2315,7 +2476,7 @@ internal sealed class MainForm : Form, IHostUi
                     string thumbPath = Path.Combine(thumbDir, $"{safeKey}.jpg");
                     File.WriteAllBytes(thumbPath, bytes);
                     _viewerConfig.UpdateThumbnail(clean, session.HostDeviceId, thumbPath);
-                    BeginInvoke(() => { if (!IsDisposed) RefreshDeviceCards(); });
+                    ScheduleDeviceCardsRefresh();
                 }
                 catch { }
             };
@@ -2498,12 +2659,27 @@ internal sealed class MainForm : Form, IHostUi
         });
     }
 
+    private static byte[] ComputeClipboardSha256(string text) =>
+        SHA256.HashData(Encoding.UTF8.GetBytes(text));
+
+    private static bool HashEquals(byte[]? a, byte[] b) =>
+        a != null && a.AsSpan().SequenceEqual(b);
+
     public void SetClipboardText(string text)
     {
         if (string.IsNullOrEmpty(text)) return;
+        var hash = ComputeClipboardSha256(text);
+        Volatile.Write(ref _lastRemoteClipboardSha256, hash);
         BeginInvoke(() =>
         {
-            try { Clipboard.SetText(text); } catch { }
+            try
+            {
+                _clipboardUpdating = true;
+                _lastRemoteClipboardSha256 = hash;
+                Clipboard.SetText(text);
+            }
+            catch { }
+            finally { _clipboardUpdating = false; }
         });
     }
 
@@ -2542,6 +2718,80 @@ internal sealed class MainForm : Form, IHostUi
         catch { }
     }
 
+    private int _ownedResourcesDisposed;
+
+    private void DisposeOwnedResources()
+    {
+        if (Interlocked.Exchange(ref _ownedResourcesDisposed, 1) != 0) return;
+
+        if (_trayIcon != null)
+        {
+            try { _trayIcon.Visible = false; } catch { }
+            try { _trayIcon.ContextMenuStrip?.Dispose(); } catch { }
+            try { _trayIcon.Dispose(); } catch { }
+            _trayIcon = null;
+        }
+
+        foreach (var s in _sessionTabs.ToList())
+        {
+            try { SaveThumbnail(s); } catch { }
+            try { s.ImeClient.Dispose(); } catch { }
+            try { s.Session.Dispose(); } catch { }
+        }
+        _sessionTabs.Clear();
+        _currentSession = null;
+
+        try { _keyboardHook?.Dispose(); } catch { }
+        _keyboardHook = null;
+
+        if (_deviceRefreshTimer != null)
+        {
+            try { _deviceRefreshTimer.Stop(); } catch { }
+            try { _deviceRefreshTimer.Dispose(); } catch { }
+            _deviceRefreshTimer = null;
+        }
+
+        if (_coalesceRefreshTimer != null)
+        {
+            try { _coalesceRefreshTimer.Stop(); } catch { }
+            try { _coalesceRefreshTimer.Dispose(); } catch { }
+            _coalesceRefreshTimer = null;
+        }
+
+        CancellationTokenSource? prevSigCts;
+        SignalingClient? sig;
+        lock (_signalingInitLock)
+        {
+            Interlocked.Increment(ref _signalingInitEpoch);
+            prevSigCts = Interlocked.Exchange(ref _signalingInitCts, null);
+            sig = Interlocked.Exchange(ref _signalingClient, null);
+        }
+        if (prevSigCts != null)
+        {
+            try { prevSigCts.Cancel(); } catch { }
+            try { prevSigCts.Dispose(); } catch { }
+        }
+
+        try { _statusPollCts.Cancel(); } catch { }
+        try { _statusPollCts.Dispose(); } catch { }
+
+        try { _connectingTimer.Stop(); } catch { }
+        try { _connectingTimer.Dispose(); } catch { }
+        var prevConnCts = Interlocked.Exchange(ref _connectingCts, null);
+        if (prevConnCts != null)
+        {
+            try { prevConnCts.Cancel(); } catch { }
+            try { prevConnCts.Dispose(); } catch { }
+        }
+
+        try { _sessionToolTip.Dispose(); } catch { }
+        try { ClearDeviceCardsAndDispose(); } catch { }
+
+        try { _discovery.Dispose(); } catch { }
+        try { _server.Dispose(); } catch { }
+        try { sig?.Dispose(); } catch { }
+    }
+
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         if (!_forceClose && _viewerConfig.MinimizeToTray && e.CloseReason == CloseReason.UserClosing)
@@ -2552,42 +2802,72 @@ internal sealed class MainForm : Form, IHostUi
             return;
         }
 
-        if (_trayIcon != null)
-        {
-            _trayIcon.Visible = false;
-            _trayIcon.Dispose();
-            _trayIcon = null;
-        }
-
-        foreach (var s in _sessionTabs.ToList())
-        {
-            SaveThumbnail(s);
-            s.ImeClient.Dispose();
-            s.Session.Dispose();
-        }
-        _sessionTabs.Clear();
-
-        _keyboardHook?.Dispose();
-        _keyboardHook = null;
-
-        _deviceRefreshTimer?.Stop();
-        _deviceRefreshTimer?.Dispose();
-        _deviceRefreshTimer = null;
-
-        _statusPollCts.Cancel();
-        _statusPollCts.Dispose();
-
-        _connectingTimer.Stop();
-        _connectingTimer.Dispose();
-        _connectingCts?.Cancel();
-        _connectingCts?.Dispose();
-
-        ClearDeviceCardsAndDispose();
-
-        _discovery.Dispose();
-        _server.Dispose();
-        _signalingClient?.Dispose();
+        DisposeOwnedResources();
         base.OnFormClosing(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            DisposeOwnedResources();
+        }
+        base.Dispose(disposing);
+    }
+
+    private void OnSignalingUpdateNoticeReceived(SignalingUpdateNotice notice)
+    {
+        if (IsDisposed) return;
+
+        string key = $"{notice.IsMandatory}:{notice.LatestVersion}:{notice.MinRequiredVersion}";
+        lock (_updateNoticeLock)
+        {
+            if (string.Equals(_lastNotifiedUpdateKey, key, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+            if (!notice.IsMandatory && _lastNotifiedUpdateKey.StartsWith("True:", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+            _lastNotifiedUpdateKey = key;
+
+            if (!IsHandleCreated || !Visible)
+            {
+                _pendingUpdateNotice = notice;
+                return;
+            }
+        }
+
+        try
+        {
+            BeginInvoke(() => ShowUpdateNoticeOnUiThread(notice));
+        }
+        catch { }
+    }
+
+    private void ShowUpdateNoticeOnUiThread(SignalingUpdateNotice notice)
+    {
+        if (IsDisposed || !Visible) return;
+
+        lock (_updateNoticeLock)
+        {
+            if (_updateDialogOpen) return;
+            _updateDialogOpen = true;
+        }
+
+        try
+        {
+            using var dlg = new UpdateNoticeDialog(notice);
+            dlg.ShowDialog(this);
+        }
+        finally
+        {
+            lock (_updateNoticeLock)
+            {
+                _updateDialogOpen = false;
+            }
+        }
     }
 
     private sealed class SpinnerBox : Control
@@ -2615,5 +2895,142 @@ internal sealed class MainForm : Form, IHostUi
     private sealed record MonitorComboItem(string DeviceName, string Title)
     {
         public override string ToString() => Title;
+    }
+
+    internal sealed class UpdateNoticeDialog : Form
+    {
+        public SignalingUpdateNotice Notice { get; }
+        public string SafeDownloadUrl { get; }
+
+        public UpdateNoticeDialog(SignalingUpdateNotice notice)
+        {
+            Notice = notice;
+            SignalingClient.TryValidateSafeDownloadUrl(notice.DownloadUrl, out string safeUrl);
+            SafeDownloadUrl = safeUrl;
+
+            Text = notice.IsMandatory ? "需要更新 RemoteDesk" : "發現新版本 RemoteDesk";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = Theme.Background;
+            ForeColor = Theme.TextPrimary;
+            Font = Theme.BodyFont;
+            ClientSize = new Size(470, string.IsNullOrWhiteSpace(notice.ReleaseNotes) ? 235 : 285);
+            ShowInTaskbar = false;
+
+            var accentColor = notice.IsMandatory ? Theme.Danger : Theme.Accent;
+
+            var pnlTopBar = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 4,
+                BackColor = accentColor
+            };
+
+            var lblTitle = new Label
+            {
+                Text = notice.IsMandatory ? "目前版本過舊，需要更新才能繼續使用外網連線" : "有新版本的 RemoteDesk 可供下載",
+                Font = Theme.CreateFont(10.5f, FontStyle.Bold),
+                ForeColor = notice.IsMandatory ? Theme.Danger : Theme.Accent,
+                Location = new Point(22, 20),
+                Size = new Size(426, 26)
+            };
+
+            string verLine = string.IsNullOrWhiteSpace(notice.MinRequiredVersion)
+                ? $"目前版本：v{notice.CurrentVersion}　→　最新版本：v{notice.LatestVersion}"
+                : $"目前版本：v{notice.CurrentVersion}　→　最新版本：v{notice.LatestVersion}（最低需求：v{notice.MinRequiredVersion}）";
+            var lblVersions = new Label
+            {
+                Text = verLine,
+                Font = Theme.CreateFont(9f, FontStyle.Bold),
+                ForeColor = Theme.TextPrimary,
+                Location = new Point(22, 52),
+                Size = new Size(426, 22)
+            };
+
+            var lblMsg = new Label
+            {
+                Text = notice.Message,
+                Font = Theme.BodyFont,
+                ForeColor = Theme.TextSecondary,
+                Location = new Point(22, 82),
+                Size = new Size(426, 56)
+            };
+
+            int nextY = 144;
+            if (!string.IsNullOrWhiteSpace(notice.ReleaseNotes))
+            {
+                var lblNotes = new Label
+                {
+                    Text = $"更新摘要：{notice.ReleaseNotes}",
+                    Font = Theme.SmallFont,
+                    ForeColor = Theme.TextPrimary,
+                    Location = new Point(22, nextY),
+                    Size = new Size(426, 44)
+                };
+                Controls.Add(lblNotes);
+                nextY += 50;
+            }
+
+            var lblUrl = new Label
+            {
+                Text = $"下載頁面：{SafeDownloadUrl}",
+                Font = Theme.SmallFont,
+                ForeColor = Theme.TextSecondary,
+                Location = new Point(22, nextY),
+                Size = new Size(426, 20),
+                AutoEllipsis = true
+            };
+
+            var btnDownload = new Button
+            {
+                Text = "前往下載最新版本",
+                BackColor = accentColor,
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat,
+                Font = Theme.CreateFont(9.5f, FontStyle.Bold),
+                Size = new Size(168, 34),
+                Location = new Point(156, ClientSize.Height - 50),
+                Cursor = Cursors.Hand
+            };
+            btnDownload.FlatAppearance.BorderSize = 0;
+            btnDownload.Click += (_, _) =>
+            {
+                try
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(SafeDownloadUrl) { UseShellExecute = true });
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(this, $"無法自動開啟瀏覽器，請手動前往：\n{SafeDownloadUrl}\n\n({ex.Message})", "下載連結", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+
+            var btnClose = new Button
+            {
+                Text = notice.IsMandatory ? "關閉" : "稍後提醒",
+                BackColor = Theme.SurfaceElevated,
+                ForeColor = Theme.TextPrimary,
+                FlatStyle = FlatStyle.Flat,
+                Font = Theme.BodyFont,
+                Size = new Size(112, 34),
+                Location = new Point(336, ClientSize.Height - 50),
+                Cursor = Cursors.Hand
+            };
+            btnClose.FlatAppearance.BorderColor = Theme.Border;
+            btnClose.FlatAppearance.BorderSize = 1;
+            btnClose.Click += (_, _) =>
+            {
+                DialogResult = DialogResult.Cancel;
+                Close();
+            };
+
+            Controls.AddRange(new Control[] { pnlTopBar, lblTitle, lblVersions, lblMsg, lblUrl, btnDownload, btnClose });
+            AcceptButton = btnDownload;
+            CancelButton = btnClose;
+        }
     }
 }

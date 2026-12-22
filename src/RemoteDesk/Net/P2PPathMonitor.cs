@@ -23,6 +23,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
     private readonly object _stateLock = new();
 
     private Task? _monitorTask;
+    private Task? _inFlightRecoveryStartedTask;
     private CancellationTokenSource? _standbyResponderCts;
     private readonly List<Task> _standbyResponderTasks = new();
     private readonly List<Task> _followerTasks = new();
@@ -235,11 +236,12 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
             }
         }
 
-        // 3. 檢查本機介面狀態（InterfaceDown）
+        // 3. 檢查本機介面狀態（InterfaceDown；異常時節流為最快 250ms 檢查一次）
         bool? ifaceAlive = null;
-        if ((now - _lastInterfaceCheckUtc).TotalMilliseconds >= _options.InterfaceCheckIntervalMs ||
-            _stream.ConsecutiveSocketErrors > 0 ||
-            _consecutiveHeartbeatTimeouts >= 1)
+        double effectiveIfaceCheckMs = (_stream.ConsecutiveSocketErrors > 0 || Volatile.Read(ref _consecutiveHeartbeatTimeouts) >= 1)
+            ? Math.Min(_options.InterfaceCheckIntervalMs, 250)
+            : _options.InterfaceCheckIntervalMs;
+        if ((now - _lastInterfaceCheckUtc).TotalMilliseconds >= effectiveIfaceCheckMs)
         {
             _lastInterfaceCheckUtc = now;
             ifaceAlive = CheckLocalInterfaceAlive(_context.ActiveInterface);
@@ -423,6 +425,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
         string oldLocalEp = _stream.LocalEndPoint?.ToString() ?? "";
         string oldRemoteEp = _stream.RemoteEndPoint.ToString() ?? "";
         var sw = System.Diagnostics.Stopwatch.StartNew();
+        bool recoverySucceeded = false;
 
         try
         {
@@ -444,7 +447,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
             _isRecovering = true;
             _stream.SuppressDeadDisconnectDuringRecovery = true;
             SetConditionLocked(P2PPathHealthState.Recovering, triggerReason);
-            PathRecoveryStarted?.Invoke(triggerReason);
+            await InvokePathRecoveryStartedBoundedAsync(triggerReason, token).ConfigureAwait(false);
             await StopStandbyRespondersAsync().ConfigureAwait(false);
 
             Log.Info($"[ICE/Reconnect] Starting recovery ConnectionAttemptId={_context.ConnectionAttemptId}, RecoveryAttempt={attempt}/{_options.MaxRecoveryAttempts}, Session={_context.SessionId}, Reason={triggerReason}, OldPair={oldPairId}, OldEpoch={oldEpoch}");
@@ -478,7 +481,8 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
                         ReceiverDeviceId = _context.RemoteDeviceId,
                         RetryRound = targetRound,
                         RetryReason = triggerReason.ToString(),
-                        RecoveryEpoch = reqEpoch
+                        RecoveryEpoch = reqEpoch,
+                        IceAuth = _context.IceAuthKey != null ? "hmac-sha256" : null
                     };
                     var postRes = await _signaling.PostSignalAsync(
                         _context.SessionId,
@@ -523,8 +527,10 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
                 var step1 = await TryStep1RecheckCurrentAsync(oldEpoch, oldPairId, oldLocalEp, oldRemoteEp, triggerReason, sw, token).ConfigureAwait(false);
                 if (step1 != null)
                 {
+                    recoverySucceeded = true;
                     FinalizeRecoveredStateLocked();
                     StartStandbyRespondersLocked();
+                    await AwaitPendingRecoveryStartedBeforeCompletedAsync(2000, token).ConfigureAwait(false);
                     PathRecoveryCompleted?.Invoke(step1);
                     return step1;
                 }
@@ -534,8 +540,10 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
             var step2 = await TryStep2AlternatePairsAsync(oldEpoch, oldPairId, oldLocalEp, oldRemoteEp, triggerReason, activeLocalUsable, sw, token).ConfigureAwait(false);
             if (step2 != null)
             {
+                recoverySucceeded = true;
                 FinalizeRecoveredStateLocked();
                 StartStandbyRespondersLocked();
+                await AwaitPendingRecoveryStartedBeforeCompletedAsync(2000, token).ConfigureAwait(false);
                 PathRecoveryCompleted?.Invoke(step2);
                 return step2;
             }
@@ -544,8 +552,10 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
             var step34 = await TryStep3And4RegatherAndNegotiateAsync(oldEpoch, targetRound, oldPairId, oldLocalEp, oldRemoteEp, triggerReason, sw, token).ConfigureAwait(false);
             if (step34 != null)
             {
+                recoverySucceeded = true;
                 FinalizeRecoveredStateLocked();
                 StartStandbyRespondersLocked();
+                await AwaitPendingRecoveryStartedBeforeCompletedAsync(2000, token).ConfigureAwait(false);
                 PathRecoveryCompleted?.Invoke(step34);
                 return step34;
             }
@@ -562,6 +572,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
             var failReport = CreateReport(false, oldEpoch, oldEpoch, triggerReason, P2PReconnectionStep.FullP2PRenegotiationFailed,
                 oldPairId, oldPairId, oldLocalEp, oldRemoteEp, sw.Elapsed, failDetail);
             StartStandbyRespondersLocked();
+            await AwaitPendingRecoveryStartedBeforeCompletedAsync(50, token).ConfigureAwait(false);
             PathRecoveryCompleted?.Invoke(failReport);
             return failReport;
         }
@@ -569,14 +580,24 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
         {
             _isRecovering = false;
             _stream.SuppressDeadDisconnectDuringRecovery = false;
-            try
+            if (recoverySucceeded)
             {
-                if (!_disposed && !_closedNormally && !_stream.IsDisposed)
+                lock (_stateLock)
                 {
-                    await DrainPendingPeerSwitchWhileLockedAsync(_cts.Token).ConfigureAwait(false);
+                    _pendingPeerSwitch = null;
                 }
             }
-            catch { }
+            else
+            {
+                try
+                {
+                    if (!_disposed && !_closedNormally && !_stream.IsDisposed)
+                    {
+                        await DrainPendingPeerSwitchWhileLockedAsync(_cts.Token).ConfigureAwait(false);
+                    }
+                }
+                catch { }
+            }
             try { _recoveryLock.Release(); } catch (ObjectDisposedException) { }
         }
     }
@@ -609,7 +630,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
         if (!await _stream.PauseReceiveLoopForCheckAsync(1500, ct).ConfigureAwait(false))
             return null;
 
-        bool switched = false;
+        bool switchAttempted = false;
         try
         {
             Socket activeSock = _stream.ActiveSocket;
@@ -642,15 +663,16 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
 
             var winner = checkRes.SelectedPair;
             var newPostCtx = BuildPostPunchContext(winner, checkRes.FinalRole == IceRole.Controlling, checkRes.TieBreaker);
-            uint newEpoch = await _stream.SwitchPathAsync(
+            var switchTask = _stream.SwitchPathAsync(
                 activeSock,
                 checkRes.SelectedRemoteEndPoint,
                 newOwnsSocket: true,
                 updatedPostPunchContext: newPostCtx,
                 callerAlreadyPausedReceive: true,
                 ct: ct,
-                targetEpoch: targetEpoch).ConfigureAwait(false);
-            switched = true;
+                targetEpoch: targetEpoch);
+            switchAttempted = true;
+            uint newEpoch = await switchTask.ConfigureAwait(false);
 
             UpdateActiveContextFromPair(winner, _context.ActiveInterface);
             Log.Info($"[ICE/Reconnect] Step 1 succeeded (rechecked active path): Attempt={_context.ConnectionAttemptId}, Session={_context.SessionId}, OldEpoch={oldEpoch} -> NewEpoch={newEpoch}, Pair={winner.PairId}, Elapsed={sw.ElapsedMilliseconds}ms");
@@ -659,7 +681,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
         }
         finally
         {
-            if (!switched)
+            if (!switchAttempted)
             {
                 _stream.ResumeReceiveAfterCheck();
             }
@@ -685,16 +707,18 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
             pausedActive = await _stream.PauseReceiveLoopForCheckAsync(1500, ct).ConfigureAwait(false);
         }
 
-        bool switched = false;
+        bool switchAttempted = false;
         try
         {
             // 先確認是否有不同於目前失效 ActiveRemote 之其他遠端候選；若完全沒有任何備援本地 Socket 也沒有其他遠端候選，Step 1 已測過此單一配對，可直接進入 Step 3
-            var altRemotes = _context.KnownRemoteCandidates
+            var knownRemotesSnapshot = _context.GetKnownRemoteCandidatesSnapshot();
+            var knownLocalsSnapshot = _context.GetKnownLocalCandidatesSnapshot();
+            var altRemotes = knownRemotesSnapshot
                 .Where(rc => !string.Equals(rc.CandidateId, _context.ActiveRemoteCandidate.CandidateId, StringComparison.OrdinalIgnoreCase))
                 .ToList();
             if (altRemotes.Count == 0 && _context.SharedInbox != null)
             {
-                foreach (var rc in _context.SharedInbox.RemoteCandidates)
+                foreach (var rc in _context.SharedInbox.GetRemoteCandidatesSnapshot())
                 {
                     if (!string.Equals(rc.CandidateId, _context.ActiveRemoteCandidate.CandidateId, StringComparison.OrdinalIgnoreCase) &&
                         !string.Equals($"{rc.Ip}:{rc.Port}", $"{_context.ActiveRemoteCandidate.Ip}:{_context.ActiveRemoteCandidate.Port}", StringComparison.OrdinalIgnoreCase))
@@ -706,7 +730,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
 
             uint targetEpoch = oldEpoch + 1;
 
-            foreach (var standby in _context.StandbyBindings)
+            foreach (var standby in _context.GetStandbyBindingsSnapshot())
             {
                 if (standby.IsDisposed || standby.IsDetached || !CandidatePairBuilder.IsSocketAlive(standby.Socket))
                     continue;
@@ -715,7 +739,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
 
                 var cands = standby.Candidates.Count > 0
                     ? standby.Candidates
-                    : _context.KnownLocalCandidates.Where(c => string.Equals(c.SocketId, standby.SocketId, StringComparison.OrdinalIgnoreCase)).ToList();
+                    : knownLocalsSnapshot.Where(c => string.Equals(c.SocketId, standby.SocketId, StringComparison.OrdinalIgnoreCase)).ToList();
                 var cloned = cands.Select(c => CloneCandidateForCheck(c, standby.SocketId, $"s2-{targetEpoch}")).ToList();
                 if (cloned.Count == 0) continue;
 
@@ -745,7 +769,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
 
             if (_context.SharedInbox != null)
             {
-                foreach (var rc in _context.SharedInbox.RemoteCandidates)
+                foreach (var rc in _context.SharedInbox.GetRemoteCandidatesSnapshot())
                 {
                     if (!candidateRemotes.Any(x => string.Equals(x.Ip, rc.Ip, StringComparison.OrdinalIgnoreCase) && x.Port == rc.Port))
                         candidateRemotes.Add(rc);
@@ -788,15 +812,16 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
             }
 
             var newPostCtx = BuildPostPunchContext(winner, checkRes.FinalRole == IceRole.Controlling, checkRes.TieBreaker);
-            uint newEpoch = await _stream.SwitchPathAsync(
+            var switchTask = _stream.SwitchPathAsync(
                 winnerSock,
                 checkRes.SelectedRemoteEndPoint,
                 newOwnsSocket: true,
                 updatedPostPunchContext: newPostCtx,
                 callerAlreadyPausedReceive: pausedActive,
                 ct: ct,
-                targetEpoch: targetEpoch).ConfigureAwait(false);
-            switched = true;
+                targetEpoch: targetEpoch);
+            switchAttempted = true;
+            uint newEpoch = await switchTask.ConfigureAwait(false);
 
             UpdateActiveContextFromPair(winner, winnerIface);
             Log.Info($"[ICE/Reconnect] Step 2 succeeded (switched to alternate candidate pair): Attempt={_context.ConnectionAttemptId}, Session={_context.SessionId}, OldPair={oldPairId} -> NewPair={winner.PairId}, Interface={winnerIface.InterfaceName}, NewEpoch={newEpoch}, Elapsed={sw.ElapsedMilliseconds}ms");
@@ -805,7 +830,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
         }
         finally
         {
-            if (pausedActive && !switched)
+            if (pausedActive && !switchAttempted)
             {
                 _stream.ResumeReceiveAfterCheck();
             }
@@ -855,7 +880,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
                 return null;
             }
 
-            IReadOnlyList<IceCandidate> remoteCandidates = _context.KnownRemoteCandidates;
+            IReadOnlyList<IceCandidate> remoteCandidates = _context.GetKnownRemoteCandidatesSnapshot();
             if (_signaling != null && _context.SharedInbox != null)
             {
                 var pubOutcome = await P2PRetryCoordinator.PublishRoundCandidatesAsync(
@@ -867,7 +892,8 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
                     round,
                     P2PFailureReason.NatMappingChanged,
                     validLocals,
-                    ct).ConfigureAwait(false);
+                    ct,
+                    _context.IceAuthKey != null ? "hmac-sha256" : null).ConfigureAwait(false);
 
                 if (pubOutcome.WorstStatus == SignalingCallStatus.SessionExpired)
                 {
@@ -961,12 +987,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
                 targetEpoch: oldEpoch + 1).ConfigureAwait(false);
 
             UpdateActiveContextFromPair(winner, winnerIface);
-            _context.KnownLocalCandidates.Clear();
-            _context.KnownLocalCandidates.AddRange(validLocals);
-            _context.KnownRemoteCandidates.Clear();
-            _context.KnownRemoteCandidates.AddRange(remoteCandidates);
-            _context.KnownPairs.Clear();
-            _context.KnownPairs.AddRange(checkRes.AllPairs);
+            _context.ReplaceKnownState(validLocals, remoteCandidates, checkRes.AllPairs);
 
             Log.Info($"[ICE/Reconnect] Step 3-5 succeeded (STUN regather & renegotiation): Attempt={_context.ConnectionAttemptId}, Session={_context.SessionId}, OldPair={oldPairId} -> NewPair={winner.PairId}, Remote={checkRes.SelectedRemoteEndPoint}, NewEpoch={newEpoch}, Elapsed={sw.ElapsedMilliseconds}ms");
             return CreateReport(true, oldEpoch, newEpoch, triggerReason, P2PReconnectionStep.RegatheredStunAndExchangedCandidates,
@@ -1143,7 +1164,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
 
                     _isRecovering = true;
                     _stream.SuppressDeadDisconnectDuringRecovery = true;
-                    PathRecoveryStarted?.Invoke(P2PPathFailureType.InterfaceDown);
+                    await InvokePathRecoveryStartedBoundedAsync(P2PPathFailureType.InterfaceDown, ct).ConfigureAwait(false);
 
                     await StopStandbyRespondersAsync().ConfigureAwait(false);
                     var removed = _context.DetachStandbyBindingBySocketId(standby.SocketId);
@@ -1166,6 +1187,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
                     FinalizeRecoveredStateLocked();
                     StartStandbyRespondersLocked();
                     Log.Info($"[ICE/Reconnect] Followed peer nomination onto standby interface {standbyIface.InterfaceName} (Attempt={_context.ConnectionAttemptId}, Session={_context.SessionId}): OldEpoch={oldEpoch} -> NewEpoch={newEpoch}");
+                    await AwaitPendingRecoveryStartedBeforeCompletedAsync(2000, ct).ConfigureAwait(false);
                     PathRecoveryCompleted?.Invoke(CreateReport(
                         true, oldEpoch, newEpoch, P2PPathFailureType.None, P2PReconnectionStep.SwitchedToAlternateExistingPair,
                         oldPairId, req.NomMsg.PairId, oldLocalEp, oldRemoteEp, sw.Elapsed, $"Followed peer onto standby interface {standbyIface.InterfaceName}"));
@@ -1174,7 +1196,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
                 {
                     _isRecovering = true;
                     _stream.SuppressDeadDisconnectDuringRecovery = true;
-                    PathRecoveryStarted?.Invoke(P2PPathFailureType.NatMappingChanged);
+                    await InvokePathRecoveryStartedBoundedAsync(P2PPathFailureType.NatMappingChanged, ct).ConfigureAwait(false);
 
                     uint newEpoch = await _stream.SwitchPathAsync(
                         _stream.ActiveSocket,
@@ -1188,6 +1210,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
                     UpdateActiveContextFromFollower(req.RemoteEndPoint, req.NomMsg, _context.ActiveInterface, _context.ActivePair.SocketId, _stream.LocalEndPoint as IPEndPoint);
                     FinalizeRecoveredStateLocked();
                     Log.Info($"[ICE/Reconnect] Followed peer-initiated path switch (Attempt={_context.ConnectionAttemptId}, Session={_context.SessionId}): OldEpoch={oldEpoch} -> NewEpoch={newEpoch}, NewRemote={req.RemoteEndPoint}");
+                    await AwaitPendingRecoveryStartedBeforeCompletedAsync(2000, ct).ConfigureAwait(false);
                     PathRecoveryCompleted?.Invoke(CreateReport(
                         true, oldEpoch, newEpoch, P2PPathFailureType.None, P2PReconnectionStep.SwitchedToAlternateExistingPair,
                         oldPairId, req.NomMsg.PairId, oldLocalEp, oldRemoteEp, sw.Elapsed, $"Aligned to peer nominated endpoint {req.RemoteEndPoint}"));
@@ -1207,13 +1230,14 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
 
     private void StartStandbyRespondersLocked()
     {
-        if (_standbyResponderCts != null || _context.StandbyBindings.Count == 0)
+        var standbys = _context.GetStandbyBindingsSnapshot();
+        if (_standbyResponderCts != null || standbys.Count == 0)
             return;
 
         _standbyResponderCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
         var token = _standbyResponderCts.Token;
 
-        foreach (var binding in _context.StandbyBindings)
+        foreach (var binding in standbys)
         {
             if (binding.IsDisposed || binding.IsDetached || !CandidatePairBuilder.IsSocketAlive(binding.Socket))
                 continue;
@@ -1256,7 +1280,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
             {
                 var recv = await binding.Socket.ReceiveFromAsync(buf, SocketFlags.None, anyEp, ct).ConfigureAwait(false);
                 var span = buf.AsSpan(0, recv.ReceivedBytes);
-                if (!IceCheckCodec.TryParse(span, out var msg)) continue;
+                if (!IceCheckCodec.TryParse(span, _context.IceAuthKey, out var msg)) continue;
                 if (!string.Equals(msg.SessionId, _context.SessionId, StringComparison.OrdinalIgnoreCase) ||
                     !string.Equals(msg.SenderDeviceId, _context.RemoteDeviceId, StringComparison.OrdinalIgnoreCase) ||
                     !string.Equals(msg.ReceiverDeviceId, _context.SelfDeviceId, StringComparison.OrdinalIgnoreCase))
@@ -1284,7 +1308,8 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
                         receiverDeviceId: _context.RemoteDeviceId,
                         localCandidateId: msg.RemoteCandidateId,
                         remoteCandidateId: msg.LocalCandidateId,
-                        pairId: msg.PairId);
+                        pairId: msg.PairId,
+                        authKey: _context.IceAuthKey);
                     await binding.Socket.SendToAsync(reply, SocketFlags.None, recv.RemoteEndPoint, ct).ConfigureAwait(false);
 
                     if (msg.MessageType == IceCheckMessageType.NominateRequest &&
@@ -1301,6 +1326,15 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
             }
             catch (OperationCanceledException) { break; }
             catch (ObjectDisposedException) { break; }
+            catch (SocketException sex) when (sex.SocketErrorCode is SocketError.NetworkDown
+                or SocketError.NotConnected
+                or SocketError.Shutdown
+                or SocketError.InvalidArgument
+                or SocketError.OperationAborted
+                or SocketError.Interrupted)
+            {
+                break;
+            }
             catch { try { await Task.Delay(30, ct).ConfigureAwait(false); } catch { break; } }
         }
     }
@@ -1357,7 +1391,8 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
             MaxCandidateAgeSeconds = 600,
             AllowRestrictedPortPredictionFallback = false,
             ForceRole = forceControllingRole ? IceRole.Controlling : null,
-            UtcNowProvider = _options.UtcNowProvider
+            UtcNowProvider = _options.UtcNowProvider,
+            IceAuthKey = _context.IceAuthKey
         };
 
     private static CandidateGatheringResult BuildNonOwningGathering(IReadOnlyList<NonOwningBindingSpec> specs)
@@ -1425,7 +1460,8 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
             SelectedRemoteCandidateId = pair.RemoteCandidateId,
             SelectedPairId = pair.PairId,
             IsControlling = isControllingOverride ?? _context.IsInitiator,
-            TieBreaker = tieBreakerOverride is > 0 ? tieBreakerOverride.Value : (ulong)(_context.IsInitiator ? 2 : 1)
+            TieBreaker = tieBreakerOverride is > 0 ? tieBreakerOverride.Value : (ulong)(_context.IsInitiator ? 2 : 1),
+            IceAuthKey = _context.IceAuthKey
         };
 
     private IceStreamPostPunchContext BuildFollowerContext(IceCheckMessage nomMsg) =>
@@ -1438,8 +1474,74 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
             SelectedRemoteCandidateId = string.IsNullOrWhiteSpace(nomMsg.LocalCandidateId) ? _context.ActiveRemoteCandidate.CandidateId : nomMsg.LocalCandidateId,
             SelectedPairId = string.IsNullOrWhiteSpace(nomMsg.PairId) ? _context.ActivePair.PairId : nomMsg.PairId,
             IsControlling = !nomMsg.IsControlling,
-            TieBreaker = (ulong)(_context.IsInitiator ? 2 : 1)
+            TieBreaker = (ulong)(_context.IsInitiator ? 2 : 1),
+            IceAuthKey = _context.IceAuthKey
         };
+
+    private async Task InvokePathRecoveryStartedBoundedAsync(P2PPathFailureType reason, CancellationToken ct)
+    {
+        var handler = PathRecoveryStarted;
+        if (handler == null) return;
+
+        Task startedTask;
+        lock (_stateLock)
+        {
+            if (_inFlightRecoveryStartedTask is { IsCompleted: false } existing)
+            {
+                startedTask = existing;
+            }
+            else
+            {
+                startedTask = Task.Run(() =>
+                {
+                    try { handler.Invoke(reason); }
+                    catch (Exception ex) { Log.Warn($"[ICE/Reconnect] PathRecoveryStarted callback exception: {ex.Message}"); }
+                });
+                _inFlightRecoveryStartedTask = startedTask;
+            }
+        }
+
+        int timeoutMs = Math.Clamp(_options.RecoveryCallbackTimeoutMs, 20, 1000);
+        try
+        {
+            await startedTask.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs), ct).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            Log.Warn($"[ICE/Reconnect] PathRecoveryStarted callback exceeded {timeoutMs}ms; continuing recovery to break blackout lock contention");
+        }
+    }
+
+    private async Task AwaitPendingRecoveryStartedBeforeCompletedAsync(int waitMs, CancellationToken ct)
+    {
+        Task? startedTask;
+        lock (_stateLock)
+        {
+            startedTask = _inFlightRecoveryStartedTask;
+        }
+        if (startedTask == null) return;
+
+        if (!startedTask.IsCompleted)
+        {
+            try
+            {
+                await startedTask.WaitAsync(TimeSpan.FromMilliseconds(Math.Max(20, waitMs)), ct).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                Log.Warn($"[ICE/Reconnect] PathRecoveryStarted callback still pending after {waitMs}ms before PathRecoveryCompleted");
+            }
+        }
+
+        if (startedTask.IsCompleted)
+        {
+            lock (_stateLock)
+            {
+                if (ReferenceEquals(_inFlightRecoveryStartedTask, startedTask))
+                    _inFlightRecoveryStartedTask = null;
+            }
+        }
+    }
 
     private void UpdateActiveContextFromPair(CandidatePair pair, DiscoveredNetworkInterface iface)
     {
@@ -1456,7 +1558,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
         string newSocketId,
         IPEndPoint? actualLocalEp)
     {
-        var baseRemote = _context.KnownRemoteCandidates.FirstOrDefault(r =>
+        var baseRemote = _context.GetKnownRemoteCandidatesSnapshot().FirstOrDefault(r =>
             r.EndPoint != null && r.EndPoint.Equals(newRemoteEp))
             ?? _context.ActiveRemoteCandidate;
 

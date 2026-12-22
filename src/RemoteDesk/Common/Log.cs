@@ -6,6 +6,8 @@ internal static class Log
     private static readonly object Gate = new();
     private static readonly List<Action<string>> Listeners = new();
     private static string? _path;
+    private static DateTime _currentDate;
+    private static string? _currentDirectory;
     public static bool ConsoleEcho { get; set; }
 
     public static string LogDirectory => Path.Combine(AppConfig.DataDirectory, "logs");
@@ -39,14 +41,27 @@ internal static class Log
     {
         get
         {
-            if (_path == null)
+            lock (Gate)
             {
-                Directory.CreateDirectory(LogDirectory);
-                _path = Path.Combine(LogDirectory, $"remotedesk-{DateTime.Now:yyyyMMdd}-{Environment.ProcessId}.log");
-                TryCleanup();
+                return GetFilePathLocked(DateTime.Now.Date);
             }
-            return _path;
         }
+    }
+
+    private static string GetFilePathLocked(DateTime today)
+    {
+        string dir = LogDirectory;
+        if (_path == null ||
+            _currentDate != today ||
+            !string.Equals(_currentDirectory, dir, StringComparison.OrdinalIgnoreCase))
+        {
+            Directory.CreateDirectory(dir);
+            _currentDate = today;
+            _currentDirectory = dir;
+            _path = Path.Combine(dir, $"remotedesk-{today:yyyyMMdd}-{Environment.ProcessId}.log");
+            TryCleanup();
+        }
+        return _path;
     }
 
     private static void TryCleanup()
@@ -65,12 +80,13 @@ internal static class Log
 
     private static void Write(string level, string msg)
     {
-        var line = $"{DateTime.Now:HH:mm:ss.fff} [{level}] [{Environment.CurrentManagedThreadId}] {msg}";
+        DateTime now = DateTime.Now;
+        var line = $"{now:HH:mm:ss.fff} [{level}] [{Environment.CurrentManagedThreadId}] {msg}";
         if (ConsoleEcho) Console.WriteLine(line);
         Action<string>[]? snapshot = null;
         lock (Gate)
         {
-            try { File.AppendAllText(FilePath, line + Environment.NewLine); } catch { }
+            try { File.AppendAllText(GetFilePathLocked(now.Date), line + Environment.NewLine); } catch { }
             if (Listeners.Count > 0) snapshot = Listeners.ToArray();
         }
         if (snapshot != null)

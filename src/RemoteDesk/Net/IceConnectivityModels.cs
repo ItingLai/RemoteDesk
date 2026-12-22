@@ -69,11 +69,11 @@ internal enum IceCheckMessageType : byte
 /// </summary>
 internal sealed class CandidatePair
 {
-    public required string PairId { get; init; }
+    public required string PairId { get; set; }
     public required string LocalCandidateId { get; init; }
-    public required string RemoteCandidateId { get; init; }
+    public required string RemoteCandidateId { get; set; }
     public required IceCandidate LocalCandidate { get; init; }
-    public required IceCandidate RemoteCandidate { get; init; }
+    public required IceCandidate RemoteCandidate { get; set; }
     public required string SocketId { get; init; }
     public required string InterfaceId { get; init; }
     public required IPEndPoint LocalEndPoint { get; init; }
@@ -131,8 +131,23 @@ internal static class IceCheckCodec
     public const uint Magic = 0x52444943; // ASCII "RDIC"
     public const byte ProtocolVersion = 0x01;
     private const int FixedHeaderSize = 42;
+    private const byte FlagHasHmac = 0x08;
+    public const int HmacSize = 32;
+    public const int MaxStringBytes = 512;
+    private static readonly byte[] HmacHkdfInfo = "RemoteDesk-RDIC-HMAC-v1"u8.ToArray();
 
     public static byte[] CreateTransactionId() => RandomNumberGenerator.GetBytes(12);
+
+    public static byte[]? DeriveAuthKey(string? sessionToken, string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionToken)) return null;
+        return HKDF.DeriveKey(
+            HashAlgorithmName.SHA256,
+            Encoding.UTF8.GetBytes(sessionToken.Trim()),
+            32,
+            Encoding.UTF8.GetBytes(sessionId ?? ""),
+            HmacHkdfInfo);
+    }
 
     public static byte[] Serialize(
         IceCheckMessageType messageType,
@@ -149,19 +164,30 @@ internal static class IceCheckCodec
         string receiverDeviceId,
         string localCandidateId,
         string remoteCandidateId,
-        string pairId)
+        string pairId,
+        byte[]? authKey = null)
     {
         if (transactionId.Length != 12)
             throw new ArgumentException("TransactionId must be exactly 12 bytes.", nameof(transactionId));
+        if (observedEndPoint != null && observedEndPoint.AddressFamily != AddressFamily.InterNetwork)
+            throw new ArgumentException("ObservedEndPoint must be an IPv4 endpoint.", nameof(observedEndPoint));
 
-        byte[] sBytes = Encoding.UTF8.GetBytes(sessionId ?? "");
-        byte[] sndBytes = Encoding.UTF8.GetBytes(senderDeviceId ?? "");
-        byte[] rcvBytes = Encoding.UTF8.GetBytes(receiverDeviceId ?? "");
-        byte[] locIdBytes = Encoding.UTF8.GetBytes(localCandidateId ?? "");
-        byte[] remIdBytes = Encoding.UTF8.GetBytes(remoteCandidateId ?? "");
-        byte[] pairIdBytes = Encoding.UTF8.GetBytes(pairId ?? "");
+        static byte[] EncodeValidatedField(string? value, string paramName)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(value ?? "");
+            if (bytes.Length > MaxStringBytes)
+                throw new ArgumentOutOfRangeException(paramName, $"Field exceeds maximum {MaxStringBytes} UTF-8 bytes.");
+            return bytes;
+        }
 
-        int totalLen = FixedHeaderSize
+        byte[] sBytes = EncodeValidatedField(sessionId, nameof(sessionId));
+        byte[] sndBytes = EncodeValidatedField(senderDeviceId, nameof(senderDeviceId));
+        byte[] rcvBytes = EncodeValidatedField(receiverDeviceId, nameof(receiverDeviceId));
+        byte[] locIdBytes = EncodeValidatedField(localCandidateId, nameof(localCandidateId));
+        byte[] remIdBytes = EncodeValidatedField(remoteCandidateId, nameof(remoteCandidateId));
+        byte[] pairIdBytes = EncodeValidatedField(pairId, nameof(pairId));
+
+        int bodyLen = FixedHeaderSize
             + 2 + sBytes.Length
             + 2 + sndBytes.Length
             + 2 + rcvBytes.Length
@@ -169,7 +195,8 @@ internal static class IceCheckCodec
             + 2 + remIdBytes.Length
             + 2 + pairIdBytes.Length;
 
-        var buf = new byte[totalLen];
+        bool hasHmac = authKey is { Length: > 0 };
+        var buf = new byte[hasHmac ? bodyLen + HmacSize : bodyLen];
         BinaryPrimitives.WriteUInt32BigEndian(buf.AsSpan(0, 4), Magic);
         buf[4] = ProtocolVersion;
         buf[5] = (byte)messageType;
@@ -178,6 +205,7 @@ internal static class IceCheckCodec
         if (isControlling) flags |= 0x01;
         if (useCandidate) flags |= 0x02;
         if (roleConflictRejected) flags |= 0x04;
+        if (hasHmac) flags |= FlagHasHmac;
         buf[6] = flags;
         buf[7] = attemptNumber;
 
@@ -199,10 +227,18 @@ internal static class IceCheckCodec
         WriteStringField(buf, ref offset, remIdBytes);
         WriteStringField(buf, ref offset, pairIdBytes);
 
+        if (hasHmac)
+        {
+            HMACSHA256.HashData(authKey!, buf.AsSpan(0, bodyLen), buf.AsSpan(bodyLen, HmacSize));
+        }
+
         return buf;
     }
 
-    public static bool TryParse(ReadOnlySpan<byte> data, out IceCheckMessage message)
+    public static bool TryParse(ReadOnlySpan<byte> data, out IceCheckMessage message) =>
+        TryParse(data, ReadOnlySpan<byte>.Empty, out message);
+
+    public static bool TryParse(ReadOnlySpan<byte> data, ReadOnlySpan<byte> authKey, out IceCheckMessage message)
     {
         message = default;
         if (data.Length < FixedHeaderSize + 12) return false;
@@ -221,6 +257,7 @@ internal static class IceCheckCodec
         bool isControlling = (flags & 0x01) != 0;
         bool useCandidate = (flags & 0x02) != 0;
         bool roleConflictRejected = (flags & 0x04) != 0;
+        bool hasHmac = (flags & FlagHasHmac) != 0;
         byte attemptNumber = data[7];
 
         byte[] txnId = data.Slice(8, 12).ToArray();
@@ -239,6 +276,21 @@ internal static class IceCheckCodec
         if (!TryReadStringField(data, ref offset, out string localCandId)) return false;
         if (!TryReadStringField(data, ref offset, out string remoteCandId)) return false;
         if (!TryReadStringField(data, ref offset, out string pairId)) return false;
+
+        if (!authKey.IsEmpty)
+        {
+            if (!hasHmac || data.Length != offset + HmacSize)
+                return false;
+
+            Span<byte> expectedHmac = stackalloc byte[HmacSize];
+            HMACSHA256.HashData(authKey, data.Slice(0, offset), expectedHmac);
+            if (!CryptographicOperations.FixedTimeEquals(expectedHmac, data.Slice(offset, HmacSize)))
+                return false;
+        }
+        else if (hasHmac || data.Length != offset)
+        {
+            return false;
+        }
 
         message = new IceCheckMessage(
             (IceCheckMessageType)typeRaw,
@@ -277,7 +329,7 @@ internal static class IceCheckCodec
         if (offset + 2 > src.Length) return false;
         ushort len = BinaryPrimitives.ReadUInt16BigEndian(src.Slice(offset, 2));
         offset += 2;
-        if (offset + len > src.Length || len > 512) return false;
+        if (offset + len > src.Length || len > MaxStringBytes) return false;
         value = len > 0 ? Encoding.UTF8.GetString(src.Slice(offset, len)) : "";
         offset += len;
         return true;
@@ -376,6 +428,7 @@ internal sealed class IceConnectivityOptions
     public Func<CancellationToken, Task<IReadOnlyList<IceCandidate>>>? IncrementalRemoteCandidatePollProvider { get; set; }
     public int IncrementalPollIntervalMs { get; set; } = 120;
     public int PacMinimumCheckWaitMs { get; set; } = 0;
+    public byte[]? IceAuthKey { get; set; }
 }
 
 /// <summary>
@@ -391,6 +444,7 @@ internal sealed class IceStreamPostPunchContext
     public required string SelectedPairId { get; init; }
     public required bool IsControlling { get; init; }
     public required ulong TieBreaker { get; init; }
+    public byte[]? IceAuthKey { get; init; }
 }
 
 /// <summary>

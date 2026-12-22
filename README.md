@@ -1,105 +1,111 @@
-# RemoteDesk (v2.0.2)
+# RemoteDesk
 
-專為 Windows 10/11 環境設計的原生跨網路遠端桌面控制系統（.NET 9 + WinForms）。從 v1.x 的純區域網路架構全面演進為 **「LAN TCP 直連 + WAN 純 P2P IPv4 UDP 穿透」** 雙模傳輸架構，在保有極致低延遲、端對端 AES-256-GCM 加密與原生日文／中文輸入法同步的同時，進一步支援多網卡／雙 WAN、NAT 穿透打洞、可靠 UDP（ARQ）、連線中無縫路徑切換與自適應畫質串流。
+**極致流暢、免註冊零帳號的 Windows 10/11 原生 P2P 遠端桌面控制系統**（.NET 9 + WinForms + Direct3D 11 / DXGI + Media Foundation）
 
----
+RemoteDesk 採用 **「LAN 區網 TCP 直連 ＋ WAN 純 P2P IPv4 UDP 穿透」** 雙模自動路由架構：輸入對方 9 位數裝置 ID 即可自動判斷同區網高速直連或跨外網 P2P 穿透，所有桌面畫面與鍵鼠輸入均於控制端與被控端之間以 **AES-256-GCM 端對端加密**點對點直傳，絕不經第三方伺服器中繼。
 
-## v2.0.2 修正摘要
-* **Multi-WAN / CGNAT 外網 P2P `prflx` 穿透修復**：放寬 `IceConnectivityChecker` 建立 Peer-Reflexive Candidate Pair 的來源 IP 範本比對限制，當實際 NAT 封包來源 IP 與 STUN 探測結果不同（雙 WAN / CGNAT / 對端候選尚未交換完成）時，Controlled 與 Controlling 雙端皆可安全建立並收斂 `prflx` 通道。
-* **唯一成功通道保留與非阻塞 ICE 檢查排程**：修正無其他已成功備援配對時，僅因死掉的 `InProgress` 候選尚未逾時而在 `NominationTimeoutMs` 提早報廢唯一可用路徑的問題；並將增量候選 HTTP 輪詢改為背景非阻塞、並行發布各輪候選與合理化 WAN P2P 檢查逾時（`22000ms`），避免排程遭 HTTP RTT 阻塞。
-* **同內網 IP / 私網撞號誤連本機防護**：在透過 Signaling `LocalIps` 進行同網段內網 TCP 預探前先排除本機自有 IP，並在握手階段驗證遠端 `HostId` 是否與目標裝置 ID 一致；若撞見相同私網 IP 之本機或其他主機，會安全關閉並自動改走外網 P2P，不再錯誤拋出「禁止連線到本機自己的 IP 或 ID」。
-* **設定內「關於本機」顯示版本資訊**：於設定介面新增「關於本機」分頁並顯示目前版本（`v2.0.2`）、裝置 ID 與系統執行環境，同時維持主畫面原有簡潔呈現；啟動日誌亦紀錄對應版本號便於排錯。
-
-## v2.0.1 修正摘要
-* **無人值守總開關與密碼登入統一管控**：關閉「啟用無人值守存取模式」後，會同步停用可信裝置自動接受、雙軌並行密碼與固定連線密碼直接登入，所有連入請求皆須經被控端現場核准（設定介面亦同步即時顯示固定密碼因未啟用無人值守而暫停使用之狀態提示）。
-* **修正清除密碼後的過期快取迴圈**：被控端清除密碼或停用無人值守密碼後，控制端連線時依 `ServerHello.HasPassword` 自動略過並清除本機過期快取密碼，改走正常授權確認流程；被控端亦對舊版用戶端之殘留密碼請求安全降級為「是否接受」互動彈窗，不再出現控制端無限提示密碼、被控端未彈窗之問題。
-* **雙軌並行授權對話框競態修正**：補強控制端密碼等待視窗與被控端快速核准之間的同步保護，避免視窗關閉競態。
-
-## v2.0.0 核心特色
-
-### 1. WAN 純 P2P IPv4 UDP 穿透架構
-* **去中心化影像直連**：所有螢幕串流與鍵鼠控制皆直接於受控端（Host）與控制端（Viewer）之間點對點傳輸，中央 Signaling 服務僅協助 9 位數裝置 ID 查詢與 P2P 握手協調，完全不中繼桌面影像或輸入封包。
-* **多網卡／雙 WAN 與出口路由綁定**：自動偵測本機可用 IPv4 實體／虛擬網路介面，為每張介面建立獨立 UDP Socket 並透過 Windows `IP_UNICAST_IF` 鎖定實體出口網卡，同時提供 **VPN Candidate Policy**（自動／納入／排除）設定。
-* **多 STUN 探測與 Candidate 收集**：支援對多組公開 STUN 伺服器進行並發探測，收集 `Host`、`Srflx` 與 `prflx` 候選端點並分析 NAT 映射行為。
-* **ICE 風格雙向連通性檢查與 Nomination**：依據候選優先權配對並執行雙向連通性驗證（Connectivity Check），由 `Controlling` 端統一執行 Nomination 選定最佳直連路徑，避免雙端各自切換衝突。
-* **智慧失敗分類與多輪策略性自動重試**：透過 `P2PRetryCoordinator` 依失敗原因自動切換策略重試（原有配對快驗 -> 輪替 STUN 與重整介面／Socket 重收集 -> 放寬逾時匯聚協商）。
-
-### 2. Reliable UDP、路徑監控與斷線無縫修復
-* **Reliable UDP ARQ 串流層 (`ReliableUdpStream`)**：完全實作標準 `System.IO.Stream`，提供 `< 1200 bytes` MTU 安全切片、256 封包滑動視窗累積 ACK、Fast Retransmit 快速重傳、RFC 6298 動態 SRTT/RTO 估算、Token Bucket 平滑發送節流（Pacing）以及 Keepalive 心跳保活，可無縫承載 ECDH + AES-256-GCM 加密通道。
-* **即時路徑品質監控與無縫切換 (`P2PPathMonitor` + `PathEpoch`)**：持續追蹤雙向心跳 RTT、滑動視窗封包遺失率與重傳率；當偵測介面斷線、NAT 映射漂移或路徑劣化時，透過 `PathEpoch` 世代防護原子切換至備援介面／路徑，維持現有工作階段不中斷。
-* **FrameSeq ACK 世代安全與自適應解析度**：導入 `FrameSeq ACK` 精準回報影格確認與往返延遲，結合 `AdaptiveResolutionController` 在「自動 / 原生鎖定 / 流暢優先」三種模式間（100% / 75% / 50%）依實際壅塞與丟包狀況平順升降解析度並動態調整 JPEG 畫質。
-
-### 3. 連線可靠度與多實例防護
-* **DNS Sinkhole 防護與 DoH 解析 (`SignalingClient`)**：支援系統 DNS 與 Cloudflare DoH (`1.1.1.1` / `1.0.0.1`) 雙路徑解析 Signaling 網域，全程強制 HTTPS / WSS TLS 憑證驗證。
-* **單實例守護與在線狀態追蹤**：`SingleInstanceGuard` 透過具名 Windows Mutex 與啟用事件避免同 Profile 重複啟動，並允許透過 `--profile <名稱>` 多組設定獨立並存；`DeviceOnlineStatusTracker` 整合主動工作階段、LAN 廣播與遠端查詢即時顯示收藏與最近連線裝置在線狀態。
+> **最新版本下載**：前往 [GitHub Releases](https://github.com/ItingLai/RemoteDesk/releases/latest) 下載 **`RemoteDeskSetup.exe`**（推薦，自動安裝 .NET 9 Desktop Runtime）或 **`RemoteDesk.msi`**。
 
 ---
 
-## 核心功能與架構
+## 核心特色
 
-### 雙軌傳輸與畫面串流
-* **DXGI Desktop Duplication 硬體加速擷取**：透過 `Vortice.Direct3D11` 與 `Vortice.DXGI` 直接由 GPU 擷取桌面畫面，低 CPU 佔用，並針對無頭環境與多螢幕具備自動切換與錯誤降級機制（GDI 備援與動態重設）。
-* **LAN 直連 + WAN P2P 自動協作**：
-  * **LAN 直連**：預設使用 TCP Port `21119` 直連，並透過 UDP Port `21118` 進行區域網路廣播自動探索。
-  * **WAN P2P**：輸入 9 位數裝置 ID 即可透過 Signaling 協調雙端 UDP 打洞建立點對點加密隧道。
-* **鼠標與多螢幕無縫體驗**：支援遠端即時游標追蹤與視覺補償、多螢幕獨立切換檢視，以及自適應解析度與 JPEG 畫質調整。
-
-### 安全與權限控制
-* **端對端加密通道 (`SecureChannel`)**：
-  * 使用 **ECDH P-256** 執行暫態金鑰交換，並以 **HKDF** 衍生雙向獨立會話金鑰。
-  * 採用 **AES-256-GCM**（12-byte Nonce + 16-byte Auth Tag）為所有影像影格與鍵鼠指令進行認證加密，並以漸進計數器防範重放攻擊。
-* **多重授權模式**：
-  * **手動確認授權**：受控端彈出連線核准視窗，顯示請求方裝置 ID、位址及 6 位數安全驗證碼，可選擇「僅接受本次」或「接受並信任此裝置」。
-  * **無人值守永久密碼**：支援以隨機鹽值（Salt）結合 **PBKDF2-SHA256** 進行密碼驗證，透過挑戰-回應（Challenge-Response）機制於不傳輸明文密碼的前提下完成鑑權，授權資訊經 Windows **DPAPI (`ProtectedData`)** 安全加密儲存。
-
-### 輸入、剪切板與 IME 同步
-* **輸入模擬 (`InputInjector`)**：完整的鍵鼠事件與高解析度滾輪轉譯，支持複合組合鍵（如 Ctrl+C、Alt+Tab、Win+D 等），切換視窗或斷線時自動釋放按鍵狀態以防卡鍵。
-* **雙向剪切板同步**：控制端與受控端之間即時雙向同步文字剪貼簿，並以內容雜湊防護避免迴圈複製。
-* **遠端 IME 狀態同步 (`ImeController` / `ImeSyncClient`)**：支援全螢幕與視窗化操控下的輸入法中英狀態與複合輸入行為協調。
+- **LAN / WAN 雙模自動切換**：同區域網路透過 UDP 廣播探測並嚴格校驗遠端 `HostId`（防私網撞號）建立高速 TCP 直連；跨外網時經由中央 Signaling 協助多網卡 STUN / ICE 雙向打洞（支援 Multi-WAN / CGNAT `prflx` 穿透），畫面與操作 100% 端對端直連。
+- **硬體編解碼＋零配置 60 FPS 串流管線**：整合 DXGI Desktop Duplication、Media Foundation 硬體視訊編解碼、LZ4 零配置壓縮、SIMD 解碼、雙階段增量 `MoveRectangle` 與 Direct3D SwapChain 繪製，徹底解除 UI 執行緒阻塞。
+- **雙通道優先排程與 SACK 可靠 UDP**：`ReliableUdpStream` 與 `SecureChannel` 實作控制通道／影像通道隔離、選擇性確認（SACK）、RFC 6298 SRTT/RTO 估算與 Token Bucket 節流；高畫質滿載或 1%–3% 掉包環境下鍵鼠操控依然跟手，網路切換時透過 `P2PPathMonitor` 與 `PathEpoch` 無縫切換備援路徑。
+- **免帳號公私鑰身分與端對端加密**：無須註冊 Email 或雲端帳號；首次啟動以 Windows **DPAPI** 保護本機 **ECDSA P-256** 裝置金鑰，每次連線以 **ECDH P-256 + HKDF + AES-256-GCM** 動態協商獨立會話金鑰，並提供 **6 位數安全確認碼（SAS）** 供雙方口頭核對以防範中間人攻擊（MITM）。
+- **專為 Windows 10/11 深度打造**：完整支援繁體中文／日文輸入法（IME）狀態與候選字游標位置同步、多螢幕一鍵切換、全螢幕、雙向剪貼簿同步、熱鍵穿透（`Alt+Tab`、`Win` 鍵）、無人值守總開關、可信裝置管理、管理員權限重新啟動（操作 UAC 視窗）與多實例 `--profile` 隔離。
+- **自動版本相容檢查**：內建伺服器版本政策檢查（`GET /api/version` 與 `HTTP 426 Upgrade Required`），新版本發布或遇重大協定更新時主動顯示安全更新提醒視窗並提供經 HTTPS 驗證的官方下載連結。
 
 ---
 
-## 系統需求與環境
+## v2.1.0 效能與穩定度實測對比
 
-* **作業系統**：Windows 10 / Windows 11 (x64)
-* **開發框架**：.NET 9 (`net9.0-windows`)
-* **依賴套件**：
-  * `Vortice.Direct3D11` (v3.8.3)
-  * `Vortice.DXGI` (v3.8.3)
-  * `System.Security.Cryptography.ProtectedData` (v9.0.0)
-  * `System.ServiceProcess.ServiceController` (v9.0.0)
-* **打包工具**：WiX Toolset v4+（含 `WixToolset.UI.wixext` 與 `WixToolset.Util.wixext`，建置 MSI 與 Burn Bootstrapper 時需要）
+於相同 Windows 11 / .NET 9 Release 基準套件與真實管線下量測（`v2.0.2` 重構前 vs `v2.1.0` 重構後）：
+
+| 測試情境 | 關鍵指標 | v2.0.2（重構前） | v2.1.0（重構後） | 改善幅度 |
+|---|---|---:|---:|---:|
+| **LAN 1080p60 全動態畫面** | 解碼／繪製 FPS | 37.22 FPS | **59.79 FPS** | **+60.6%** |
+| **LAN 1080p60 畫面端對端** | E2E P50 延遲 | 60.82 ms | **19.99 ms** | **-67.1%** |
+| **LAN 1080p60 每幀記憶體** | 託管配置 / GC 次數 | 3,050 KB (87 GC) | **23.4 KB (0 GC)** | **-99.2% (0 GC)** |
+| **LAN 靜止閒置畫面** | 單核 CPU 使用率 | 2.60% | **0.52%** | **-80.0%** |
+| **WAN 20 Mbps / 30ms RTT 1080p60** | 解碼 FPS | 7.28 FPS | **31.20 FPS** | **+328.6% (4.3×)** |
+| **WAN 10 Mbps / 50ms / 1% 掉包** | 1080p60 FPS | 2.99 FPS | **13.62 FPS** | **+355.5% (4.55×)** |
+| **滿載串流下 MouseMove** | P95 / Max 尾端延遲 | 224.6 / 262.5 ms | **50.0 / 54.2 ms** | **-77.7% / -79.4%** |
+| **滿載串流下 KeyEvent** | P95 延遲（RTO 逾時） | 234.0 ms (8 RTO) | **50.4 ms (0 RTO)** | **-78.5% (0 逾時)** |
+| **Host ↔ Viewer 心跳監控** | P95 RTT | 366.0 ms | **37.0 ms** | **-89.9%** |
+| **3% 掉包 + 12ms 抖動** | 持續解碼 FPS | 22.35 FPS | **32.71 FPS** | **+46.4% (0 失步)** |
+| **網卡中斷無縫路徑切換** | 切換完成 P95 耗時 | 206.04 ms | **157.26 ms** | **-23.7% (100% 復原)** |
 
 ---
 
-## 建置與執行指南
+## 安裝與快速上手
 
-### 1. 從原始碼編譯與測試
-```bash
+### 下載安裝包（推薦）
+
+請至 [GitHub Releases](https://github.com/ItingLai/RemoteDesk/releases/latest) 選擇適合您的 Windows (x64) 安裝檔（支援從舊版直接覆蓋升級，原裝置 ID 與設定完整保留）：
+
+| 安裝檔 | 適用對象 | 說明 |
+|---|---|---|
+| **`RemoteDeskSetup.exe`**（推薦） | 一般個人與初次安裝者 | WiX Burn 引導安裝程式，會自動偵測並從微軟官方下載補齊 **.NET 9 Desktop Runtime (x64)** |
+| **`RemoteDesk.msi`** | 已有 .NET 9 環境或企業派送 | 標準 Windows Installer 輕量封裝，支援靜默安裝（`msiexec /i RemoteDesk.msi /qn`） |
+
+### 系統需求
+
+- **作業系統**：Windows 10 / Windows 11（64 位元 x64）
+- **執行環境**：Microsoft .NET 9 Desktop Runtime (x64)（`RemoteDeskSetup.exe` 會自動安裝）
+- **顯示介面**：建議支援 Direct3D 11 / DXGI 硬體加速（無硬體支援時自動降級至 GDI 相容擷取）
+
+### 常用連線方式
+
+1. **即時協助（免密碼）**：輸入對方 9 位數裝置 ID 發起連線 → 雙方畫面會同時顯示本次臨時金鑰衍生的 **6 位數安全確認碼** → 口頭核對一致後由被控端按下「接受」（無須手動輸入確認碼）。
+2. **無人值守存取**：於被控端「設定」開啟 **「啟用無人值守存取模式」**，即可使用「可信裝置名單」或「固定連線密碼（PBKDF2-SHA256 挑戰-回應驗證）」自動核准接入；關閉總開關時立即停用所有免確認存取。
+3. **操作 UAC 權限視窗**：於被控端主畫面點選「以系統管理員重新啟動」，即可順暢控制工作管理員與 Windows UAC 管理員視窗。
+
+---
+
+## 從原始碼建置與開發
+
+### 1. 編譯與執行測試
+
+需要安裝 [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0)（Windows x64）：
+
+```powershell
 # 還原並以 Release 模式建置完整方案
 dotnet build RemoteDesk.sln -c Release
 
-# 執行單元與回歸測試
+# 執行自動化單元與回歸測試
 dotnet test RemoteDesk.sln -c Release
 
-# 啟動應用程式
+# 直接啟動應用程式
 dotnet run --project src/RemoteDesk/RemoteDesk.csproj -c Release
 ```
 
-### 2. 產出發行執行檔與 Windows 安裝檔
-執行自動化 WiX Toolset 打包腳本，將自動發布 `RemoteDesk.exe` 並編譯產出 **`dist/RemoteDesk.msi`** 與 **`dist/RemoteDeskSetup.exe`**（內建 .NET 9 Desktop Runtime x64 檢測與線上下載安裝流程）：
+### 2. 產出 Windows 安裝包（`.msi` 與 `Setup.exe`）
+
+需預先安裝 WiX Toolset v4+（含 `WixToolset.UI.wixext` 與 `WixToolset.Util.wixext`），執行腳本後將自動發布 `RemoteDesk.exe` 並於 `dist/` 產出 `RemoteDesk.msi` 與 `RemoteDeskSetup.exe`：
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\installer\build-installer.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build-installer.ps1
 ```
 
-### 3. 命令列引數 (CLI Arguments)
-應用程式支援透過命令列參數快速連線或建立獨立設定檔：
+### 3. 命令列引數（CLI Arguments）
+
 ```text
---connect <ID/IP>    啟動後自動嘗試連線至指定 9 位數裝置 ID 或 IP(:Port)
---profile <名稱>     使用獨立設定檔目錄 (DataDirectory) 與單實例鎖，便於多實例分開配置與測試
---port <連接埠>      指定本機 TCP 監聽連接埠 (預設 21119)
+--connect <ID/IP>    啟動後自動嘗試連線至指定 9 位數裝置 ID 或區網 IP(:Port)
+--profile <名稱>     使用獨立設定檔目錄 (DataDirectory) 與單實例鎖，便於多實例分開配置
+--port <連接埠>      指定本機 TCP 監聽連接埠（預設 21119）
 --help, -h           顯示命令列使用說明對話框
 ```
+
+---
+
+## 安全架構說明
+
+1. **端對端加密（E2EE）**：連線握手採 **ECDH P-256** 臨時密鑰交換並以 **HKDF-SHA256** 衍生獨立雙向金鑰（控制通道與影像通道分離金鑰），所有影格與輸入指令皆以 **AES-256-GCM**（12-byte Nonce + 16-byte Tag）認證加密並防範重放攻擊。
+2. **6 位數安全確認碼（SAS）**：由雙方會話握手轉錄（Transcript）雜湊衍生，確保連線未被中間人替換公鑰；關閉工作階段即銷毀臨時金鑰。
+3. **本機身分與憑據保護**：裝置 ECDSA P-256 私鑰與本機設定受 Windows **DPAPI (`ProtectedData`)** 綁定保護；無人值守固定密碼以隨機鹽值 + **PBKDF2-SHA256** 儲存並採挑戰-回應驗證，絕不明文傳輸。
+4. **DNS 防污染**：`SignalingClient` 內建系統 DNS 與 Cloudflare DoH（`1.1.1.1` / `1.0.0.1`）雙路徑防 DNS Sinkhole 機制，並全程強制 HTTPS / WSS TLS 驗證。
 
 ---
 
@@ -107,43 +113,53 @@ powershell -ExecutionPolicy Bypass -File .\installer\build-installer.ps1
 
 ```text
 RemoteDesk/
-├── RemoteDesk.sln                        # Visual Studio / .NET 方案檔
-├── installer/                            # WiX Toolset v4 安裝包建置腳本與定義
-│   ├── Bundle.wxs                        # Burn Bootstrapper (.NET 9 Desktop Runtime 檢測/安裝)
-│   ├── Package.wxs                       # MSI 安裝包元件與捷徑定義
-│   └── build-installer.ps1               # Release 發布與 MSI / Setup.exe 自動化建置腳本
+├── RemoteDesk.sln                  # .NET 9 方案檔
+├── installer/                      # WiX Toolset v4 安裝封裝定義與自動化腳本
+│   ├── Bundle.wxs                  # Burn Bootstrapper（自動偵測並補齊 .NET 9 Desktop Runtime）
+│   ├── Package.wxs                 # MSI 安裝元件、檔案關聯與捷徑定義
+│   └── build-installer.ps1         # Release 發布與 MSI / Setup.exe 建置腳本
 ├── src/
-│   ├── RemoteDesk/                       # 主程式 (.NET 9 WinForms, x64)
-│   │   ├── Common/                       # 設定 (AppConfig)、協定、加密通道 (SecureChannel)、裝置識別、自適應解析度規則與單實例守護
-│   │   ├── Controls/                     # 深色主題自繪卡片與向量圖示元件
-│   │   ├── Host/                         # 受控端邏輯 (DXGI 擷取、FrameEncoder、自適應解析度、輸入模擬、存取核准)
-│   │   ├── Native/                       # Win32 P/Invoke 宣告 (Input, IMC/IME, DWM/DXGI)
-│   │   ├── Net/                          # LAN 探索、SignalingClient (DoH)、Multi-NIC/STUN、ICE 打洞、ReliableUdpStream、P2PPathMonitor
-│   │   ├── Viewer/                       # 控制端視窗、桌面畫布、FrameDecoder、KeyboardHook、IME 同步
-│   │   ├── MainForm.cs                   # 主控面板 (裝置 ID、遠端連線、收藏／最近設備在線狀態與系統匣)
-│   │   ├── ConnectionHistoryForm.cs      # 連線紀錄檢視視窗
-│   │   ├── SettingsForm.cs               # 本機設定 (無人值守密碼、畫質／解析度模式、VPN 候選策略)
-│   │   └── Program.cs                    # 程式進入點與 CLI 參數解析
-│   └── RemoteDesk.Installer/             # 獨立圖形化安裝程式引擎專案
+│   ├── RemoteDesk/                 # 主程式（.NET 9 WinForms, x64）
+│   │   ├── Common/                 # 設定、協定、SecureChannel、Lz4Codec、MfVideoCodec、裝置身分與自適應解析度
+│   │   ├── Controls/               # 深色主題自繪卡片與向量圖示元件
+│   │   ├── Host/                   # 被控端（DXGI 擷取、FrameEncoder、輸入注入、IME 與存取核准）
+│   │   ├── Native/                 # Win32 P/Invoke（Input、IME、DWM / DXGI）
+│   │   ├── Net/                    # LAN 探索、SignalingClient (DoH/WSS)、Multi-NIC/STUN、ICE、ReliableUdpStream、P2PPathMonitor
+│   │   ├── Viewer/                 # 控制端（DesktopCanvas、FrameDecoder、KeyboardHook、IME 同步）
+│   │   ├── MainForm.cs             # 主介面、在線狀態、系統匣與版本更新提醒視窗
+│   │   ├── ConnectionHistoryForm.cs# 連線紀錄檢視
+│   │   ├── SettingsForm.cs         # 本機設定、無人值守、畫質模式、VPN 策略與「關於本機」版本資訊
+│   │   └── Program.cs              # 程式進入點與 CLI 參數處理
+│   └── RemoteDesk.Installer/       # 獨立圖形化安裝程式引擎專案
 └── tests/
-    └── RemoteDesk.Tests/                 # xUnit 測試專案 (涵蓋協定、加解密、Multi-NIC、STUN/ICE、ReliableUDP 與編解碼回歸測試)
+    └── RemoteDesk.Tests/           # xUnit 自動化單元與回歸測試（協定、加密、編解碼、雙通道 SACK、ICE 與 UI）
 ```
 
 ---
 
-## 安裝包與執行檔說明
+## 版本更新紀錄
 
-* **`RemoteDeskSetup.exe`**（推薦）：WiX Burn 安裝引導程式，會自動檢測目標電腦是否已安裝 Microsoft .NET 9 Desktop Runtime (x64)，若尚未安裝將自動下載官方執行環境並靜默安裝，隨後完成 RemoteDesk 主程式部署。
-* **`RemoteDesk.msi`**：純 Windows Installer 安裝套件，適用於已具備 .NET 9 Desktop Runtime (x64) 之環境直接安裝或企業批次佈署。
+### v2.1.0
+- **媒體管線與 60 FPS 流暢度重構**：新增 Media Foundation 硬體視訊編解碼（`MfVideoCodec`）、LZ4 零配置壓縮（`Lz4Codec`）、SIMD 解碼與 Direct3D SwapChain 繪製解耦；LAN 1080p60 達 `59.8 FPS`（0 GC、E2E P50 延遲 `-67.1%`），WAN 20M 提升 `4.3×`，閒置 CPU 降低 `80%`。
+- **雙通道優先排程與 SACK 可靠 UDP**：控制與影像完全分流，搭配選擇性確認（SACK）與自適應節流，滿載下鍵鼠 P95 尾端延遲大降 `77%–85%`，3% 掉包保持零失步與 `100%` 斷網切換復原。
+- **Signaling WSS 即時推播與版本更新提醒**：支援 WSS `/ws/signaling` 即時連線邀請、啟動與連線時自動檢核伺服器 `/api/version` 與 `HTTP 426 Upgrade Required`，並以深色更新提示視窗安全引導前往 GitHub Releases 下載新版。
+- **安全性與健壯性加固**：修正 `SwitchPathAsync` 早期取消競態、游標與畫布資源生命週期邊界，並移除原始碼中殘留的開發機絕對路徑。
+
+### v2.0.2
+- 修復 Multi-WAN / CGNAT 下外網 P2P `prflx` 候選收斂問題與唯一可用路徑提早逾時問題。
+- 新增同內網私網撞號防護（於同網段預探握手驗證遠端 `HostId`）與「設定 → 關於本機」版本顯示。
+
+### v2.0.1
+- 統一由「啟用無人值守存取模式」總開關控管固定密碼與可信裝置直連，並修復清除密碼後的過期快取迴圈。
+
+### v2.0.0
+- 正式演進為「LAN TCP 直連 ＋ WAN 純 P2P IPv4 UDP 穿透」雙模架構，導入 Multi-NIC / STUN / ICE、Reliable UDP ARQ、路徑監控無縫切換與自適應解析度控制。
 
 ---
 
 ## 疑難排解
 
-* **跨外網 P2P 連線失敗或耗時過長**：
-  * 若雙端均位於嚴格對稱型 NAT（Symmetric NAT）或企業級 UDP 封鎖防火牆環境，純 P2P UDP 打洞可能受限，建議確認路由器啟用 UDP NAT 穿透或放行出站 UDP 流量。
-  * 若環境啟用多個 VPN 虛擬介面影響候選配對，可於「設定」中調整 **VPN 候選介面策略**（自動 / 排除）。
-* **畫面擷取異常或全黑**：
-  * 當處於多 GPU 環境或 UAC 權限提示畫面切換時，DXGI 可能觸發暫時性裝置中斷；程式內建自動切換與 GDI 備援擷取機制可維持連線。如遇完全黑屏，請確認未於受控端鎖定螢幕且遠端服務以適當權限運行。
-* **區域網路無法發現裝置**：
-  * 確認雙端皆連入同一區域網路子網，且 Windows 防火牆允許 TCP Port `21119`（資料傳輸）及 UDP Port `21118`（區域廣播探索）。
+- **跨外網 P2P 連線失敗或耗時過長**：若雙端皆位於嚴格對稱型 NAT（Symmetric NAT）或封鎖對外 UDP 的企業防火牆環境，請確認防火牆放行對外 UDP；若裝有多個 VPN 介面，可於「設定」調整 **VPN 候選介面策略**（自動／排除）。
+- **遠端無法點擊系統管理員視窗或 UAC 提示**：因 Windows UIPI 安全限制，請於被控端點選「以系統管理員重新啟動」後再操作。
+- **區域網路無法發現裝置**：確認雙端處於同一子網段，且 Windows 防火牆允許 TCP Port `21119`（資料傳輸）及 UDP Port `21118`（區域廣播探索）。
+- **如何查看版本號**：於主畫面點選右上角「設定」→「關於本機」即可檢視目前程式版本、裝置 ID 與執行環境資訊。

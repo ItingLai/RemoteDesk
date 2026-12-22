@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -166,6 +167,9 @@ internal static class StunClient
         "stun2.l.google.com:19302",
         "stun.cloudflare.com:3478"
     };
+
+    private static readonly ConcurrentDictionary<string, (IPAddress Ip, long ExpiresTs)> DnsCache =
+        new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// 建立 20 位元組的 STUN Binding Request 封包。
@@ -487,6 +491,7 @@ internal static class StunClient
                         var recvResult = await boundSocket.ReceiveFromAsync(recvBuf, SocketFlags.None, remoteEp, recvCts.Token).ConfigureAwait(false);
                         var span = recvBuf.AsSpan(0, recvResult.ReceivedBytes);
                         if (span.Length < 20) continue;
+                        if (BinaryPrimitives.ReadUInt32BigEndian(span.Slice(4, 4)) != MagicCookie) continue;
 
                         string txnHex = Convert.ToHexString(span.Slice(8, 12));
                         (StunProbeRecord record, byte[] request, long sentTs) entry;
@@ -552,6 +557,7 @@ internal static class StunClient
                     catch (ObjectDisposedException)
                     {
                         MarkRemainingAs(pendingByTxn, stateLock, StunQueryFailureReason.SocketError, "Socket disposed during STUN probe");
+                        try { recvCts.Cancel(); } catch { }
                         break;
                     }
                     catch (SocketException sex)
@@ -561,12 +567,14 @@ internal static class StunClient
                         if (IsFatalInterfaceSocketError(sex.SocketErrorCode))
                         {
                             MarkRemainingAs(pendingByTxn, stateLock, StunQueryFailureReason.SocketError, $"Interface/Socket error: {sex.SocketErrorCode}");
+                            try { recvCts.Cancel(); } catch { }
                             break;
                         }
                     }
                     catch (Exception ex)
                     {
                         MarkRemainingAs(pendingByTxn, stateLock, StunQueryFailureReason.SocketError, ex.Message);
+                        try { recvCts.Cancel(); } catch { }
                         break;
                     }
                 }
@@ -727,8 +735,20 @@ internal static class StunClient
             return parsed.AddressFamily == AddressFamily.InterNetwork ? parsed : null;
         }
 
+        long nowTs = Stopwatch.GetTimestamp();
+        if (DnsCache.TryGetValue(host, out var cached) && nowTs < cached.ExpiresTs)
+        {
+            return cached.Ip;
+        }
+
         var addresses = await Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, ct).ConfigureAwait(false);
-        return addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
+        var ipv4 = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
+        if (ipv4 != null)
+        {
+            long ttlTicks = (long)(60.0 * Stopwatch.Frequency);
+            DnsCache[host] = (ipv4, Stopwatch.GetTimestamp() + ttlTicks);
+        }
+        return ipv4;
     }
 
     /// <summary>

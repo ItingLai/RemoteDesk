@@ -75,6 +75,34 @@ internal sealed class ImeController
                 Win32.SMTO_ABORTIFHUNG, Timeout, out _);
     }
 
+    /// <summary>非同步版 IME 切換（於獨立背景工作者執行，不阻塞擷取執行緒）。</summary>
+    public async Task ApplyAsync(ImeState target, CancellationToken ct)
+    {
+        var hwnd = FocusWindow(out var tid);
+        if (hwnd == IntPtr.Zero) return;
+        var cur = Win32.GetKeyboardLayout(tid).ToInt64();
+
+        if ((cur & 0xFFFF) != target.LangId || (cur != target.KeyboardLayout && HasLayout(target.KeyboardLayout)))
+        {
+            var hkl = FindLayout(target);
+            if (hkl != IntPtr.Zero && hkl.ToInt64() != cur)
+            {
+                var top = Win32.GetForegroundWindow();
+                Win32.PostMessage(top, Win32.WM_INPUTLANGCHANGEREQUEST, IntPtr.Zero, hkl);
+                if (hwnd != top) Win32.PostMessage(hwnd, Win32.WM_INPUTLANGCHANGEREQUEST, IntPtr.Zero, hkl);
+                await Task.Delay(60, ct).ConfigureAwait(false);
+            }
+        }
+
+        var imeWnd = Win32.ImmGetDefaultIMEWnd(hwnd);
+        if (imeWnd == IntPtr.Zero) return;
+        Win32.SendMessageTimeout(imeWnd, Win32.WM_IME_CONTROL, Win32.IMC_SETOPENSTATUS, target.Open ? 1 : 0,
+            Win32.SMTO_ABORTIFHUNG, Timeout, out _);
+        if (target.Open)
+            Win32.SendMessageTimeout(imeWnd, Win32.WM_IME_CONTROL, Win32.IMC_SETCONVERSIONMODE, target.Conversion,
+                Win32.SMTO_ABORTIFHUNG, Timeout, out _);
+    }
+
     /// <summary>本機輸入法模式：讓遠端輸入法維持英數，避免文字被二次組字。</summary>
     public void ForceAlphanumeric()
     {

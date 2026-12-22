@@ -153,7 +153,7 @@ internal sealed class SettingsForm : Form
         }
         else
         {
-            _identity = DeviceIdentity.LoadOrCreate(AppConfig.SharedDirectory, hostConfig.DeviceId, hostConfig.DeviceName);
+            _identity = DeviceIdentity.LoadOrCreate(AppConfig.IdentityDirectory, hostConfig.DeviceId, hostConfig.DeviceName);
             _ownsIdentity = true;
         }
 
@@ -626,7 +626,7 @@ internal sealed class SettingsForm : Form
         {
             if (MessageBox.Show(this, "重新產生裝置身分將更換本機 ECDSA 金鑰對。\n先前已將本機加入信任的其他電腦將會要求重新配對確認，是否確定重新產生？", "身分重新產生確認", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
             {
-                _identity.Regenerate(AppConfig.SharedDirectory);
+                _identity.Regenerate(AppConfig.IdentityDirectory);
                 _hostConfig.DeviceId = _identity.DeviceId;
                 _hostConfig.TrySave();
                 _lblDeviceId.Text = $"本機 Device ID: {AppConfig.FormatId(_identity.DeviceId)}";
@@ -646,7 +646,7 @@ internal sealed class SettingsForm : Form
         pnlAccount.Controls.AddRange(new Control[] { _lblDeviceId, _lblDeviceName, _lblFingerprint, btnRegenerate, lblAccountMode });
 
         // 7. About Panel (關於本機)
-        string appVer = typeof(SettingsForm).Assembly.GetName().Version?.ToString(3) ?? "2.0.2";
+        string appVer = typeof(SettingsForm).Assembly.GetName().Version?.ToString(3) ?? "2.1.0";
         var pnlAbout = CreateContentPanel("About This Device (關於本機)");
         var lblAppVersion = new Label
         {

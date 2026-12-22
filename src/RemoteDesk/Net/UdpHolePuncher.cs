@@ -24,6 +24,7 @@ internal enum SignalProcessDisposition
 /// </summary>
 internal sealed class SignalingSessionInbox
 {
+    private readonly object _sync = new();
     private readonly string _sessionId;
     private readonly string _localDeviceId;
     private readonly string _remoteDeviceId;
@@ -34,16 +35,27 @@ internal sealed class SignalingSessionInbox
     private readonly HashSet<int> _doneRounds = new();
 
     public string SessionId => _sessionId;
-    public int AppliedCount { get; private set; }
-    public int DuplicateCount { get; private set; }
-    public int RejectedCount { get; private set; }
-    public int PendingAckCount => _pendingAckIds.Count;
-    public bool RemoteDone { get; private set; }
-    public int HighestRemoteRound { get; private set; }
-    public int HighestRecoveryEpochRequested { get; private set; }
-    public int HighestRecoveryRetryRound { get; private set; }
-    public string LatestRecoveryReason { get; private set; } = "";
+    public int AppliedCount { get { lock (_sync) return _appliedCount; } }
+    public int DuplicateCount { get { lock (_sync) return _duplicateCount; } }
+    public int RejectedCount { get { lock (_sync) return _rejectedCount; } }
+    public int PendingAckCount { get { lock (_sync) return _pendingAckIds.Count; } }
+    public bool RemoteDone { get { lock (_sync) return _remoteDone; } }
+    public int HighestRemoteRound { get { lock (_sync) return _highestRemoteRound; } }
+    public int HighestRecoveryEpochRequested { get { lock (_sync) return _highestRecoveryEpochRequested; } }
+    public int HighestRecoveryRetryRound { get { lock (_sync) return _highestRecoveryRetryRound; } }
+    public string LatestRecoveryReason { get { lock (_sync) return _latestRecoveryReason; } }
+    public bool PeerSupportsIceAuth { get { lock (_sync) return _peerSupportsIceAuth; } }
     public List<IceCandidate> RemoteCandidates { get; } = new();
+
+    private int _appliedCount;
+    private int _duplicateCount;
+    private int _rejectedCount;
+    private bool _remoteDone;
+    private int _highestRemoteRound;
+    private int _highestRecoveryEpochRequested;
+    private int _highestRecoveryRetryRound;
+    private string _latestRecoveryReason = "";
+    private bool _peerSupportsIceAuth;
 
     public SignalingSessionInbox(
         string sessionId,
@@ -57,17 +69,38 @@ internal sealed class SignalingSessionInbox
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
     }
 
-    public bool IsRoundDone(int minRound) => _doneRounds.Any(r => r >= minRound);
+    public bool IsRoundDone(int minRound)
+    {
+        lock (_sync)
+        {
+            return _doneRounds.Any(r => r >= minRound);
+        }
+    }
+
+    public IReadOnlyList<IceCandidate> GetRemoteCandidatesSnapshot()
+    {
+        lock (_sync)
+        {
+            return RemoteCandidates.ToList();
+        }
+    }
 
     public IReadOnlyList<IceCandidate> GetEffectiveRemoteCandidates(int targetRound, bool allowFallbackToOlderRounds = true)
     {
-        var newerOrCurrent = _roundCandidates.Where(x => x.Round >= targetRound).ToList();
-        bool hasCompleteNewRound = IsRoundDone(targetRound) && newerOrCurrent.Count > 0;
+        List<(IceCandidate Candidate, int Round)> snapshot;
+        bool hasCompleteNewRound;
+        lock (_sync)
+        {
+            snapshot = _roundCandidates.ToList();
+            hasCompleteNewRound = _doneRounds.Any(r => r >= targetRound) && snapshot.Any(x => x.Round >= targetRound);
+        }
+
+        var newerOrCurrent = snapshot.Where(x => x.Round >= targetRound).ToList();
 
         IEnumerable<(IceCandidate Candidate, int Round)> source = hasCompleteNewRound
             ? newerOrCurrent
             : (allowFallbackToOlderRounds
-                ? _roundCandidates.OrderByDescending(x => x.Round)
+                ? snapshot.OrderByDescending(x => x.Round)
                 : newerOrCurrent);
 
         var result = new List<IceCandidate>();
@@ -91,13 +124,13 @@ internal sealed class SignalingSessionInbox
         parsed = null;
         if (msg == null)
         {
-            RejectedCount++;
+            lock (_sync) { _rejectedCount++; }
             return SignalProcessDisposition.RejectedInvalidPayload;
         }
 
         if (!string.Equals(msg.SessionId, _sessionId, StringComparison.OrdinalIgnoreCase))
         {
-            RejectedCount++;
+            lock (_sync) { _rejectedCount++; }
             return SignalProcessDisposition.RejectedSessionMismatch;
         }
 
@@ -105,7 +138,7 @@ internal sealed class SignalingSessionInbox
         if (string.IsNullOrWhiteSpace(receiverId) ||
             !string.Equals(receiverId, _localDeviceId, StringComparison.OrdinalIgnoreCase))
         {
-            RejectedCount++;
+            lock (_sync) { _rejectedCount++; }
             return SignalProcessDisposition.RejectedReceiverMismatch;
         }
 
@@ -113,98 +146,105 @@ internal sealed class SignalingSessionInbox
         if (string.IsNullOrWhiteSpace(senderId) ||
             !string.Equals(senderId, _remoteDeviceId, StringComparison.OrdinalIgnoreCase))
         {
-            RejectedCount++;
+            lock (_sync) { _rejectedCount++; }
             return SignalProcessDisposition.RejectedSenderMismatch;
         }
 
         if (msg.IsExpired(_utcNow()))
         {
-            RejectedCount++;
+            lock (_sync) { _rejectedCount++; }
             return SignalProcessDisposition.RejectedExpired;
         }
 
         var sig = IceSignal.FromJson(msg.Data);
         if (sig == null)
         {
-            RejectedCount++;
+            lock (_sync) { _rejectedCount++; }
             return SignalProcessDisposition.RejectedInvalidPayload;
         }
 
         if (!string.IsNullOrEmpty(sig.SessionId) &&
             !string.Equals(sig.SessionId, _sessionId, StringComparison.OrdinalIgnoreCase))
         {
-            RejectedCount++;
+            lock (_sync) { _rejectedCount++; }
             return SignalProcessDisposition.RejectedSessionMismatch;
         }
 
         if (!string.IsNullOrEmpty(sig.ReceiverDeviceId) &&
             !string.Equals(sig.ReceiverDeviceId, _localDeviceId, StringComparison.OrdinalIgnoreCase))
         {
-            RejectedCount++;
+            lock (_sync) { _rejectedCount++; }
             return SignalProcessDisposition.RejectedReceiverMismatch;
         }
 
         if (!string.IsNullOrEmpty(sig.SenderDeviceId) &&
             !string.Equals(sig.SenderDeviceId, _remoteDeviceId, StringComparison.OrdinalIgnoreCase))
         {
-            RejectedCount++;
+            lock (_sync) { _rejectedCount++; }
             return SignalProcessDisposition.RejectedSenderMismatch;
         }
 
         parsed = sig;
-
         string dedupKey = BuildDedupKey(msg, sig);
-        if (_processedMessageIds.Contains(dedupKey))
-        {
-            DuplicateCount++;
-            return SignalProcessDisposition.DuplicateSkipped;
-        }
 
-        if (sig.Type == "candidate" && sig.Candidate != null)
+        lock (_sync)
         {
-            int sigRound = sig.RetryRound > 0 ? sig.RetryRound : 1;
-            HighestRemoteRound = Math.Max(HighestRemoteRound, sigRound);
-            var cand = sig.Candidate;
-            if (cand.ValidityStatus == CandidateValidityStatus.Valid &&
-                cand.AddressFamily == AddressFamily.InterNetwork &&
-                cand.EndPoint != null)
+            if (_processedMessageIds.Contains(dedupKey))
             {
-                _roundCandidates.Add((cand, sigRound));
-                bool exists = RemoteCandidates.Any(c =>
-                    (!string.IsNullOrWhiteSpace(c.CandidateId) && !string.IsNullOrWhiteSpace(cand.CandidateId) &&
-                     string.Equals(c.CandidateId, cand.CandidateId, StringComparison.OrdinalIgnoreCase)) ||
-                    (c.Type == cand.Type && c.Ip == cand.Ip && c.Port == cand.Port));
-                if (!exists)
+                _duplicateCount++;
+                return SignalProcessDisposition.DuplicateSkipped;
+            }
+
+            if (string.Equals(sig.IceAuth, "hmac-sha256", StringComparison.OrdinalIgnoreCase))
+            {
+                _peerSupportsIceAuth = true;
+            }
+
+            if (sig.Type == "candidate" && sig.Candidate != null)
+            {
+                int sigRound = sig.RetryRound > 0 ? sig.RetryRound : 1;
+                _highestRemoteRound = Math.Max(_highestRemoteRound, sigRound);
+                var cand = sig.Candidate;
+                if (cand.ValidityStatus == CandidateValidityStatus.Valid &&
+                    cand.AddressFamily == AddressFamily.InterNetwork &&
+                    cand.EndPoint != null)
                 {
-                    RemoteCandidates.Add(cand);
+                    _roundCandidates.Add((cand, sigRound));
+                    bool exists = RemoteCandidates.Any(c =>
+                        (!string.IsNullOrWhiteSpace(c.CandidateId) && !string.IsNullOrWhiteSpace(cand.CandidateId) &&
+                         string.Equals(c.CandidateId, cand.CandidateId, StringComparison.OrdinalIgnoreCase)) ||
+                        (c.Type == cand.Type && c.Ip == cand.Ip && c.Port == cand.Port));
+                    if (!exists)
+                    {
+                        RemoteCandidates.Add(cand);
+                    }
                 }
             }
-        }
-        else if (sig.Type == "candidates-done")
-        {
-            int doneRound = sig.RetryRound > 0 ? sig.RetryRound : 1;
-            HighestRemoteRound = Math.Max(HighestRemoteRound, doneRound);
-            _doneRounds.Add(doneRound);
-            RemoteDone = true;
-        }
-        else if (sig.Type == "path-recheck")
-        {
-            int reqEpoch = sig.RecoveryEpoch > 0 ? sig.RecoveryEpoch : 1;
-            if (sig.RetryRound > HighestRecoveryRetryRound)
+            else if (sig.Type == "candidates-done")
             {
-                HighestRecoveryRetryRound = sig.RetryRound;
+                int doneRound = sig.RetryRound > 0 ? sig.RetryRound : 1;
+                _highestRemoteRound = Math.Max(_highestRemoteRound, doneRound);
+                _doneRounds.Add(doneRound);
+                _remoteDone = true;
             }
-            if (reqEpoch >= HighestRecoveryEpochRequested)
+            else if (sig.Type == "path-recheck")
             {
-                HighestRecoveryEpochRequested = reqEpoch;
-                LatestRecoveryReason = sig.RetryReason ?? "";
+                int reqEpoch = sig.RecoveryEpoch > 0 ? sig.RecoveryEpoch : 1;
+                if (sig.RetryRound > _highestRecoveryRetryRound)
+                {
+                    _highestRecoveryRetryRound = sig.RetryRound;
+                }
+                if (reqEpoch >= _highestRecoveryEpochRequested)
+                {
+                    _highestRecoveryEpochRequested = reqEpoch;
+                    _latestRecoveryReason = sig.RetryReason ?? "";
+                }
             }
+
+            _processedMessageIds.Add(dedupKey);
+            _appliedCount++;
+            return SignalProcessDisposition.Applied;
         }
-
-        _processedMessageIds.Add(dedupKey);
-
-        AppliedCount++;
-        return SignalProcessDisposition.Applied;
     }
 
     private static string BuildDedupKey(SignalingMessageInfo msg, IceSignal sig) =>
@@ -239,7 +279,7 @@ internal sealed class SignalingSessionInbox
             {
                 if (!string.IsNullOrWhiteSpace(s.MessageId))
                 {
-                    _pendingAckIds.Add(s.MessageId);
+                    lock (_sync) { _pendingAckIds.Add(s.MessageId); }
                 }
 
                 if (sig?.Type == "candidate" && sig.Candidate != null)
@@ -252,7 +292,7 @@ internal sealed class SignalingSessionInbox
                 // 已處理過但伺服器可能重送（先前 ACK 遺失或延遲），仍補送 ACK 讓伺服器標記完成但不重複執行動作
                 if (!string.IsNullOrWhiteSpace(s.MessageId))
                 {
-                    _pendingAckIds.Add(s.MessageId);
+                    lock (_sync) { _pendingAckIds.Add(s.MessageId); }
                 }
             }
             else
@@ -263,7 +303,7 @@ internal sealed class SignalingSessionInbox
 
         ct.ThrowIfCancellationRequested();
 
-        if (_pendingAckIds.Count > 0)
+        if (PendingAckCount > 0)
         {
             var ackRes = await FlushPendingAcksDetailedAsync(transport, ct).ConfigureAwait(false);
             if (ackRes.Status == SignalingCallStatus.SessionExpired)
@@ -290,15 +330,22 @@ internal sealed class SignalingSessionInbox
 
     internal async Task<SignalingAckResult> FlushPendingAcksDetailedAsync(IP2PSignalingTransport transport, CancellationToken ct = default)
     {
-        if (_pendingAckIds.Count == 0) return new SignalingAckResult(true, SignalingCallStatus.Ok);
+        List<string> batch;
+        lock (_sync)
+        {
+            if (_pendingAckIds.Count == 0) return new SignalingAckResult(true, SignalingCallStatus.Ok);
+            batch = _pendingAckIds.ToList();
+        }
 
-        var batch = _pendingAckIds.ToList();
         var ackRes = await transport.AckSignalsAsync(_sessionId, batch, ct).ConfigureAwait(false);
         if (ackRes.Succeeded)
         {
-            foreach (var id in batch)
+            lock (_sync)
             {
-                _pendingAckIds.Remove(id);
+                foreach (var id in batch)
+                {
+                    _pendingAckIds.Remove(id);
+                }
             }
             return ackRes;
         }
@@ -364,7 +411,8 @@ internal static class UdpHolePuncher
         int timeoutMs,
         IceGatheringOptions? gatheringOptions = null,
         IceConnectivityOptions? connectivityOptions = null,
-        bool retainStandbyBindingsForMonitoring = false)
+        bool retainStandbyBindingsForMonitoring = false,
+        byte[]? iceAuthKey = null)
     {
         int effectiveTotal = Math.Max(800, timeoutMs);
         int stunTimeout = gatheringOptions?.StunTimeoutMs ?? Math.Min(1500, Math.Max(450, effectiveTotal / 5));
@@ -387,7 +435,8 @@ internal static class UdpHolePuncher
                 IncludeLoopbackFallback = true
             },
             ConnectivityOptions = connectivityOptions,
-            RetainStandbyBindingsForMonitoring = retainStandbyBindingsForMonitoring
+            RetainStandbyBindingsForMonitoring = retainStandbyBindingsForMonitoring,
+            IceAuthKey = iceAuthKey ?? connectivityOptions?.IceAuthKey
         };
     }
 }

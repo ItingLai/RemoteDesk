@@ -2,8 +2,12 @@ using System.Buffers;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO.Compression;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using RemoteDesk.Common;
+using Vortice;
+using Vortice.Direct3D11;
+using Vortice.Mathematics;
 
 namespace RemoteDesk.Viewer;
 
@@ -22,8 +26,9 @@ internal enum FrameDecodeStatus
 }
 
 /// <summary>
-/// 影像區塊解碼器：接收遠端傳來的 JPEG / Deflate 壓縮區塊，
-/// 並直接渲染到本機點陣圖 (32bpp BGRA) 上，支援區域性髒污更新以達成極致效能。
+/// 影像區塊與硬體視訊串流解碼器：
+/// 支援並行圖塊 (JPEG / LZ4 / Deflate) 與 Media Foundation H.264/HEVC 解碼，
+/// 並採雙緩衝繪製快照徹底消除 DrawTo 與 DecodeFrame 間的 _renderLock 競爭。
 /// </summary>
 internal sealed unsafe class FrameDecoder : IDisposable
 {
@@ -35,10 +40,48 @@ internal sealed unsafe class FrameDecoder : IDisposable
     private Bitmap? _bitmap;
     private byte[]? _buffer;
     private byte* _bufPtr;
+
+    // 繪製端雙緩衝快照，讓 g.DrawImage 絕不持有 _renderLock
+    private readonly object _drawLock = new();
+    private Bitmap? _drawBitmap;
+    private byte[]? _drawBuffer;
+    private byte* _drawPtr;
+    private int _drawW;
+    private int _drawH;
+    private uint _drawVersion;
+    private const int MaxTrackedDrawDirtyRects = 32;
+    private const int MaxTrackedDrawMoveRects = 16;
+    private const int MaxStagedDrawDirtyBytes = 2 * 1024 * 1024;
+    private readonly Rectangle[] _pendingDrawDirtyRects = new Rectangle[MaxTrackedDrawDirtyRects];
+    private readonly MoveRectangle[] _pendingDrawMoveRects = new MoveRectangle[MaxTrackedDrawMoveRects];
+    private int _pendingDrawDirtyCount;
+    private int _pendingDrawMoveCount;
+    private bool _drawFullDirty = true;
+
+    // FullFrame 單圖塊 O(1) POH 交換緩衝區（零 8.29MB 拷貝）
+    private readonly object _decodeStagingLock = new();
+    private Bitmap? _decodeStagingBitmap;
+    private byte[]? _decodeStagingBuf;
+    private byte* _decodeStagingPtr;
+    private int _decodeStagingW;
+    private int _decodeStagingH;
+
+    // 視訊串流解碼器（H.264 / HEVC）及無鎖暫存緩衝區
+    private readonly object _codecLock = new();
+    private MfVideoDecoder? _videoDecoder;
+    private VideoCodecKind _videoDecoderKind;
+    private int _videoDecoderW;
+    private int _videoDecoderH;
+    private byte[]? _codecStagingBuf;
+    private byte* _codecStagingPtr;
+    private Bitmap? _codecStagingBitmap;
+    private int _codecStagingW;
+    private int _codecStagingH;
+
     private readonly object _renderLock = new();
     private int _width;
     private int _height;
-    private bool _disposed;
+    private int _disposed;
     private uint _canvasVersion;
     private uint _streamConfigVersion;
     private bool _hasValidBaseline;
@@ -48,6 +91,8 @@ internal sealed unsafe class FrameDecoder : IDisposable
     private uint _highestAcceptedFrameSeq;
     private uint _minAcceptedFrameSeqOnReconnect;
     private bool _enforceMinFrameSeq;
+    private uint _reconnectBaselineConfigVersion;
+    private bool _awaitingPostRecoveryConfig;
     private long _rejectedStalePathFrames;
 
     public event Action? DesyncDetected;
@@ -62,14 +107,16 @@ internal sealed unsafe class FrameDecoder : IDisposable
     public bool IsPathReconnecting { get { lock (_renderLock) return _isPathReconnecting; } }
     public long RejectedStalePathFrames => Interlocked.Read(ref _rejectedStalePathFrames);
 
-    /// <summary>
-    /// P2P 路徑進入重新檢查/切換期間調用：在切換完成前拒絕接受任何在途或舊路徑遲到影格，防止誤套用或觸發虛假 Desync。
-    /// </summary>
     public void BeginPathReconnection()
     {
         lock (_renderLock)
         {
             _isPathReconnecting = true;
+            if (_streamConfigVersion > 0)
+            {
+                _reconnectBaselineConfigVersion = Math.Max(_reconnectBaselineConfigVersion, _streamConfigVersion);
+                _awaitingPostRecoveryConfig = true;
+            }
             if (_highestAcceptedFrameSeq > 0)
             {
                 _minAcceptedFrameSeqOnReconnect = Math.Max(_minAcceptedFrameSeqOnReconnect, _highestAcceptedFrameSeq + 1);
@@ -77,9 +124,6 @@ internal sealed unsafe class FrameDecoder : IDisposable
         }
     }
 
-    /// <summary>
-    /// P2P 路徑完成重連切換後調用：解除阻擋並以先前最高已接受 FrameSeq 建立最低水位，僅接受新路徑之後的新影格與新基準。
-    /// </summary>
     public void CompletePathReconnection(bool requireNewFrameSeqAbovePrevious = true)
     {
         lock (_renderLock)
@@ -153,9 +197,6 @@ internal sealed unsafe class FrameDecoder : IDisposable
         return true;
     }
 
-    /// <summary>
-    /// 預先宣告即將切換的串流解析度設定版本，重置畫布基準版本同時保留上一解析度縮放影像避免黑畫面閃爍。
-    /// </summary>
     public void ConfigureStream(uint configVersion, int width, int height)
     {
         if (!TryValidateFrameDimensions(width, height, out _))
@@ -167,6 +208,10 @@ internal sealed unsafe class FrameDecoder : IDisposable
         lock (_renderLock)
         {
             if (configVersion < _streamConfigVersion) return;
+            if (_awaitingPostRecoveryConfig && configVersion > _reconnectBaselineConfigVersion)
+            {
+                _awaitingPostRecoveryConfig = false;
+            }
             _streamConfigVersion = configVersion;
             Resize(width, height);
         }
@@ -177,17 +222,15 @@ internal sealed unsafe class FrameDecoder : IDisposable
         if (!TryValidateFrameDimensions(width, height, out int bufferBytes)) return;
         lock (_renderLock)
         {
-            if (_disposed) return;
+            if (Volatile.Read(ref _disposed) != 0) return;
             if (_width == width && _height == height && _bitmap != null) return;
 
             var newBuffer = GC.AllocateUninitializedArray<byte>(bufferBytes, pinned: true);
-            byte* newPtr = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(
-                ref MemoryMarshal.GetArrayDataReference(newBuffer));
+            byte* newPtr = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(newBuffer));
             var newBitmap = new Bitmap(width, height, checked(width * 4), PixelFormat.Format32bppRgb, (IntPtr)newPtr);
 
             if (_bitmap != null && _width > 0 && _height > 0)
             {
-                // 解析度切換瞬間將舊畫布影像平滑延伸至新 BackBuffer，避免等待 Keyframe 期間閃現黑屏
                 using var g = Graphics.FromImage(newBitmap);
                 g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
                 g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
@@ -203,16 +246,18 @@ internal sealed unsafe class FrameDecoder : IDisposable
             _height = height;
             _canvasVersion = 0;
             _hasValidBaseline = false;
+            _drawFullDirty = true;
+            _pendingDrawDirtyCount = 0;
+            _pendingDrawMoveCount = 0;
             _buffer = newBuffer;
             _bufPtr = newPtr;
             _bitmap = newBitmap;
         }
     }
 
-    /// <summary>
-    /// 解碼收到的 VideoFrame 封包，並回傳有變動的區域矩形與明確的解碼狀態。
-    /// 完整支援 StreamConfigVersion 隔離、Move Rectangles、Dirty Rectangles、FrameVersion、FrameType 與嚴格邊界防護。
-    /// </summary>
+    private readonly record struct TileMeta(int X, int Y, int W, int H, TileEncoding Enc, int DataOffset, int DataLen, int ByteCount);
+    private readonly record struct DecodedTile(int X, int Y, int W, int H, byte[] Buffer);
+
     public Rectangle DecodeFrame(
         ReadOnlySpan<byte> packet,
         out uint sequence,
@@ -231,7 +276,10 @@ internal sealed unsafe class FrameDecoder : IDisposable
         status = FrameDecodeStatus.Failed;
 
         DecodedTile[]? decoded = null;
+        TileMeta[]? metas = null;
         int tileCount = 0;
+        bool stagingTaken = false;
+        bool swappedStaging = false;
         try
         {
             var r = new PacketReader(packet);
@@ -254,7 +302,7 @@ internal sealed unsafe class FrameDecoder : IDisposable
                 return Rectangle.Empty;
             }
 
-            if (!TryValidateFrameDimensions(frameW, frameH, out _))
+            if (!TryValidateFrameDimensions(frameW, frameH, out int frameBufferBytes))
             {
                 Interlocked.Increment(ref _decodeFailureCount);
                 Log.Warn($"[FrameDecoder] 影格尺寸非法或溢位 {frameW}x{frameH} (序號={sequence})，拒絕配置並請求 Keyframe。");
@@ -266,13 +314,15 @@ internal sealed unsafe class FrameDecoder : IDisposable
             uint pendingConfigVersion;
             lock (_renderLock)
             {
-                if (_disposed)
+                if (Volatile.Read(ref _disposed) != 0)
                 {
                     status = FrameDecodeStatus.Failed;
                     return Rectangle.Empty;
                 }
 
-                if (_isPathReconnecting || (_enforceMinFrameSeq && sequence < _minAcceptedFrameSeqOnReconnect))
+                if (_isPathReconnecting
+                    || (_enforceMinFrameSeq && sequence < _minAcceptedFrameSeqOnReconnect)
+                    || (_awaitingPostRecoveryConfig && (!hasConfigVer || packetConfigVersion <= _reconnectBaselineConfigVersion)))
                 {
                     Interlocked.Increment(ref _rejectedStalePathFrames);
                     status = FrameDecodeStatus.StalePath;
@@ -281,7 +331,6 @@ internal sealed unsafe class FrameDecoder : IDisposable
 
                 if (hasConfigVer && packetConfigVersion < _streamConfigVersion)
                 {
-                    // 丟棄屬於舊解析度設定版本的過期影格（防止汙染新解析度 BackBuffer），不視為解碼失敗亦不重複觸發 Keyframe
                     status = FrameDecodeStatus.StaleConfigVersion;
                     return Rectangle.Empty;
                 }
@@ -324,7 +373,6 @@ internal sealed unsafe class FrameDecoder : IDisposable
 
             int minX = int.MaxValue, minY = int.MaxValue, maxX = int.MinValue, maxY = int.MinValue;
 
-            // 1. 在完全無鎖狀態下讀取所有 MoveRects 與 Tiles 元資料並嚴格驗證邊界與整數溢位
             int moveCount = r.U16();
             if (moveCount > MaxMoveRectCount)
             {
@@ -372,63 +420,97 @@ internal sealed unsafe class FrameDecoder : IDisposable
                 return Rectangle.Empty;
             }
 
-            decoded = tileCount > 0 ? new DecodedTile[tileCount] : Array.Empty<DecodedTile>();
-
-            // 2. 在完全無鎖 (Zero Lock) 狀態下執行軟體 JPEG / Deflate 解碼
-            for (int i = 0; i < tileCount; i++)
+            if (tileCount > 0)
             {
-                int x = r.U16();
-                int y = r.U16();
-                int w = r.U16();
-                int h = r.U16();
-                var enc = (TileEncoding)r.U8();
-                var data = r.Bytes();
+                metas = ArrayPool<TileMeta>.Shared.Rent(tileCount);
+                decoded = ArrayPool<DecodedTile>.Shared.Rent(tileCount);
+                Array.Clear(decoded, 0, tileCount);
 
-                if (!TryValidateTileBounds(x, y, w, h, frameW, frameH, out int byteCount))
+                fixed (byte* pPktBase = packet)
                 {
-                    Interlocked.Increment(ref _decodeFailureCount);
-                    Log.Warn($"[FrameDecoder] 非法 Tile 邊界或尺寸溢位 ({x},{y},{w}x{h} 於 {frameW}x{frameH}, 序號={sequence})，拒絕套用並請求 Keyframe。");
-                    status = FrameDecodeStatus.Failed;
-                    DesyncDetected?.Invoke();
-                    return Rectangle.Empty;
-                }
+                    for (int i = 0; i < tileCount; i++)
+                    {
+                        int x = r.U16();
+                        int y = r.U16();
+                        int w = r.U16();
+                        int h = r.U16();
+                        var enc = (TileEncoding)r.U8();
+                        var data = r.Bytes();
 
-                byte[] rented = ArrayPool<byte>.Shared.Rent(byteCount);
-                decoded[i] = new DecodedTile(x, y, w, h, rented);
+                        if (!TryValidateTileBounds(x, y, w, h, frameW, frameH, out int byteCount))
+                        {
+                            Interlocked.Increment(ref _decodeFailureCount);
+                            Log.Warn($"[FrameDecoder] 非法 Tile 邊界或尺寸溢位 ({x},{y},{w}x{h} 於 {frameW}x{frameH}, 序號={sequence})，拒絕套用並請求 Keyframe。");
+                            status = FrameDecodeStatus.Failed;
+                            DesyncDetected?.Invoke();
+                            return Rectangle.Empty;
+                        }
 
-                if (enc == TileEncoding.Jpeg)
-                {
-                    DecodeJpegTileToBuffer(w, h, data, rented);
-                }
-                else if (enc == TileEncoding.JpegDownscaled2x)
-                {
-                    DecodeJpegDownscaled2xTileToBuffer(w, h, data, rented);
-                }
-                else if (enc == TileEncoding.Deflate)
-                {
-                    DecodeDeflateTileToBuffer(w, h, data, rented);
-                }
-                else
-                {
-                    throw new InvalidDataException($"未知區塊編碼類型 {(byte)enc}");
-                }
+                        int offset = data.IsEmpty
+                            ? 0
+                            : (int)Unsafe.ByteOffset(ref Unsafe.AsRef<byte>(pPktBase), ref MemoryMarshal.GetReference(data));
+                        metas[i] = new TileMeta(x, y, w, h, enc, offset, data.Length, byteCount);
 
-                if (x < minX) minX = x;
-                if (y < minY) minY = y;
-                if (x + w > maxX) maxX = x + w;
-                if (y + h > maxY) maxY = y + h;
+                        if (x < minX) minX = x;
+                        if (y < minY) minY = y;
+                        if (x + w > maxX) maxX = x + w;
+                        if (y + h > maxY) maxY = y + h;
+                    }
+
+                    // 2. 無鎖並行解碼所有圖塊（單一全畫面 FullFrame 直接寫入 POH 交換緩衝區，省去 8.29MB 拷貝）
+                    if (tileCount == 1
+                        && frameType == FrameType.FullFrame
+                        && (moveRects == null || moveRects.Count == 0)
+                        && metas[0].X == 0 && metas[0].Y == 0
+                        && metas[0].W == frameW && metas[0].H == frameH
+                        && Monitor.TryEnter(_decodeStagingLock))
+                    {
+                        stagingTaken = true;
+                        if (_decodeStagingBitmap == null
+                            || _decodeStagingBuf == null
+                            || _decodeStagingBuf.Length < frameBufferBytes
+                            || _decodeStagingW != frameW
+                            || _decodeStagingH != frameH)
+                        {
+                            _decodeStagingBitmap?.Dispose();
+                            _decodeStagingBuf = GC.AllocateUninitializedArray<byte>(frameBufferBytes, pinned: true);
+                            _decodeStagingPtr = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_decodeStagingBuf));
+                            _decodeStagingBitmap = new Bitmap(frameW, frameH, checked(frameW * 4), PixelFormat.Format32bppRgb, (IntPtr)_decodeStagingPtr);
+                            _decodeStagingW = frameW;
+                            _decodeStagingH = frameH;
+                        }
+                        DecodeSingleTileToBuffer(pPktBase, metas[0], _decodeStagingBuf);
+                        swappedStaging = true;
+                    }
+                    else if (tileCount == 1)
+                    {
+                        DecodeSingleTile(pPktBase, metas[0], out decoded[0]);
+                    }
+                    else
+                    {
+                        byte* pPktPinned = pPktBase;
+                        var metasLocal = metas;
+                        var decodedLocal = decoded;
+                        Parallel.For(0, tileCount, i =>
+                        {
+                            DecodeSingleTile(pPktPinned, metasLocal[i], out decodedLocal[i]);
+                        });
+                    }
+                }
             }
 
-            // 3. 所有 JPEG 軟體解碼完成後，僅在極速 MemoryCopy 期間持有 _renderLock，並於成功寫入後才提交版本狀態
+            // 3. 短暫持有 _renderLock 套用位移與圖塊複製
             lock (_renderLock)
             {
-                if (_disposed || _bufPtr == null)
+                if (Volatile.Read(ref _disposed) != 0 || _bufPtr == null)
                 {
                     status = FrameDecodeStatus.Failed;
                     return Rectangle.Empty;
                 }
 
-                if (_isPathReconnecting || (_enforceMinFrameSeq && sequence < _minAcceptedFrameSeqOnReconnect))
+                if (_isPathReconnecting
+                    || (_enforceMinFrameSeq && sequence < _minAcceptedFrameSeqOnReconnect)
+                    || (_awaitingPostRecoveryConfig && (!hasConfigVer || packetConfigVersion <= _reconnectBaselineConfigVersion)))
                 {
                     Interlocked.Increment(ref _rejectedStalePathFrames);
                     status = FrameDecodeStatus.StalePath;
@@ -437,7 +519,6 @@ internal sealed unsafe class FrameDecoder : IDisposable
 
                 if (_streamConfigVersion != pendingConfigVersion)
                 {
-                    // 解碼期間已切換至較新的解析度組態，靜默放棄避免寫入新畫布
                     status = FrameDecodeStatus.StaleConfigVersion;
                     return Rectangle.Empty;
                 }
@@ -456,30 +537,115 @@ internal sealed unsafe class FrameDecoder : IDisposable
                     return Rectangle.Empty;
                 }
 
-                if (moveRects != null && moveRects.Count > 0)
+                if (swappedStaging)
                 {
-                    if (!ApplyMoveRectangles(moveRects))
-                    {
-                        Interlocked.Increment(ref _decodeFailureCount);
-                        status = FrameDecodeStatus.Failed;
-                        DesyncDetected?.Invoke();
-                        return Rectangle.Empty;
-                    }
+                    (_buffer, _decodeStagingBuf) = (_decodeStagingBuf, _buffer);
+                    byte* tmpPtr = _bufPtr;
+                    _bufPtr = _decodeStagingPtr;
+                    _decodeStagingPtr = tmpPtr;
+                    (_bitmap, _decodeStagingBitmap) = (_decodeStagingBitmap, _bitmap);
+                    _decodeStagingW = _width;
+                    _decodeStagingH = _height;
+                    _drawFullDirty = true;
+                    _pendingDrawDirtyCount = 0;
+                    _pendingDrawMoveCount = 0;
                 }
-
-                int dstStride = checked(_width * 4);
-                for (int i = 0; i < tileCount; i++)
+                else
                 {
-                    var dt = decoded[i];
-                    if (!TryValidateTileBounds(dt.X, dt.Y, dt.W, dt.H, _width, _height, out _)) continue;
-                    int rowBytes = checked(dt.W * 4);
-                    fixed (byte* pSrc = dt.Buffer)
+                    if (moveRects != null && moveRects.Count > 0)
                     {
-                        for (int row = 0; row < dt.H; row++)
+                        if (!ApplyMoveRectangles(moveRects))
                         {
-                            byte* s = pSrc + (long)row * rowBytes;
-                            byte* d = _bufPtr + (long)(dt.Y + row) * dstStride + (long)dt.X * 4;
-                            Buffer.MemoryCopy(s, d, rowBytes, rowBytes);
+                            Interlocked.Increment(ref _decodeFailureCount);
+                            status = FrameDecodeStatus.Failed;
+                            DesyncDetected?.Invoke();
+                            return Rectangle.Empty;
+                        }
+                    }
+
+                    int dstStride = checked(_width * 4);
+                    for (int i = 0; i < tileCount; i++)
+                    {
+                        var dt = decoded![i];
+                        if (dt.Buffer == null || !TryValidateTileBounds(dt.X, dt.Y, dt.W, dt.H, _width, _height, out _)) continue;
+                        int rowBytes = checked(dt.W * 4);
+                        fixed (byte* pSrc = dt.Buffer)
+                        {
+                            if (dt.X == 0 && rowBytes == dstStride)
+                            {
+                                long totalBytes = (long)dt.H * dstStride;
+                                Buffer.MemoryCopy(pSrc, _bufPtr + (long)dt.Y * dstStride, totalBytes, totalBytes);
+                            }
+                            else
+                            {
+                                for (int row = 0; row < dt.H; row++)
+                                {
+                                    byte* s = pSrc + (long)row * rowBytes;
+                                    byte* d = _bufPtr + (long)(dt.Y + row) * dstStride + (long)dt.X * 4;
+                                    Buffer.MemoryCopy(s, d, rowBytes, rowBytes);
+                                }
+                            }
+                        }
+                    }
+
+                    if (frameType == FrameType.FullFrame)
+                    {
+                        _drawFullDirty = true;
+                        _pendingDrawDirtyCount = 0;
+                        _pendingDrawMoveCount = 0;
+                    }
+                    else if (moveRects != null && moveRects.Count > 0)
+                    {
+                        if (!_drawFullDirty
+                            && _pendingDrawMoveCount == 0
+                            && _pendingDrawDirtyCount == 0
+                            && moveRects.Count <= MaxTrackedDrawMoveRects
+                            && tileCount <= MaxTrackedDrawDirtyRects)
+                        {
+                            for (int i = 0; i < moveRects.Count; i++)
+                                _pendingDrawMoveRects[_pendingDrawMoveCount++] = moveRects[i];
+
+                            for (int i = 0; i < tileCount; i++)
+                            {
+                                var dt = decoded![i];
+                                if (dt.Buffer == null || !TryValidateTileBounds(dt.X, dt.Y, dt.W, dt.H, _width, _height, out _)) continue;
+                                _pendingDrawDirtyRects[_pendingDrawDirtyCount++] = new Rectangle(dt.X, dt.Y, dt.W, dt.H);
+                            }
+                        }
+                        else
+                        {
+                            _drawFullDirty = true;
+                            _pendingDrawDirtyCount = 0;
+                            _pendingDrawMoveCount = 0;
+                        }
+                    }
+                    else if (!_drawFullDirty && tileCount > 0)
+                    {
+                        if (_pendingDrawDirtyCount + tileCount > MaxTrackedDrawDirtyRects)
+                        {
+                            _drawFullDirty = true;
+                            _pendingDrawDirtyCount = 0;
+                            _pendingDrawMoveCount = 0;
+                        }
+                        else
+                        {
+                            long pendingArea = 0;
+                            for (int k = 0; k < _pendingDrawDirtyCount; k++)
+                                pendingArea += (long)_pendingDrawDirtyRects[k].Width * _pendingDrawDirtyRects[k].Height;
+                            for (int i = 0; i < tileCount; i++)
+                            {
+                                var dt = decoded![i];
+                                if (dt.Buffer == null || !TryValidateTileBounds(dt.X, dt.Y, dt.W, dt.H, _width, _height, out _)) continue;
+                                var rect = new Rectangle(dt.X, dt.Y, dt.W, dt.H);
+                                _pendingDrawDirtyRects[_pendingDrawDirtyCount++] = rect;
+                                pendingArea += (long)rect.Width * rect.Height;
+                            }
+                            if (pendingArea > ((long)_width * _height) / 2)
+                            {
+                                _drawFullDirty = true;
+                                _pendingDrawDirtyCount = 0;
+                                _pendingDrawMoveCount = 0;
+                            }
                         }
                     }
                 }
@@ -492,6 +658,8 @@ internal sealed unsafe class FrameDecoder : IDisposable
                 if (frameType == FrameType.FullFrame)
                 {
                     _hasValidBaseline = true;
+                    if (_awaitingPostRecoveryConfig && hasConfigVer && packetConfigVersion > _reconnectBaselineConfigVersion)
+                        _awaitingPostRecoveryConfig = false;
                 }
             }
 
@@ -520,16 +688,283 @@ internal sealed unsafe class FrameDecoder : IDisposable
         }
         finally
         {
+            if (stagingTaken) Monitor.Exit(_decodeStagingLock);
             if (decoded != null)
             {
                 for (int i = 0; i < tileCount; i++)
                 {
                     if (decoded[i].Buffer != null)
-                    {
                         ArrayPool<byte>.Shared.Return(decoded[i].Buffer);
+                }
+                ArrayPool<DecodedTile>.Shared.Return(decoded);
+            }
+            if (metas != null)
+                ArrayPool<TileMeta>.Shared.Return(metas);
+            Volatile.Write(ref _lastDecodeDurationMs, (float)decodeSw.Elapsed.TotalMilliseconds);
+        }
+    }
+
+    private static void DecodeSingleTileToBuffer(byte* pPktBase, in TileMeta meta, byte[] targetBuffer)
+    {
+        var data = new ReadOnlySpan<byte>(pPktBase + meta.DataOffset, meta.DataLen);
+        if (meta.Enc == TileEncoding.Jpeg)
+        {
+            DecodeJpegTileToBuffer(meta.W, meta.H, data, targetBuffer);
+        }
+        else if (meta.Enc == TileEncoding.JpegDownscaled2x)
+        {
+            DecodeJpegDownscaled2xTileToBuffer(meta.W, meta.H, data, targetBuffer);
+        }
+        else if (meta.Enc == TileEncoding.Deflate)
+        {
+            DecodeDeflateTileToBuffer(meta.W, meta.H, data, targetBuffer);
+        }
+        else if (meta.Enc == TileEncoding.Lz4)
+        {
+            DecodeLz4TileToBuffer(meta.W, meta.H, data, targetBuffer);
+        }
+        else
+        {
+            throw new InvalidDataException($"未知區塊編碼類型 {(byte)meta.Enc}");
+        }
+    }
+
+    private static void DecodeSingleTile(byte* pPktBase, in TileMeta meta, out DecodedTile dt)
+    {
+        byte[] rented = ArrayPool<byte>.Shared.Rent(meta.ByteCount);
+        try
+        {
+            DecodeSingleTileToBuffer(pPktBase, meta, rented);
+            dt = new DecodedTile(meta.X, meta.Y, meta.W, meta.H, rented);
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+            throw;
+        }
+    }
+
+    internal Rectangle DecodeCodecFrame(
+        ReadOnlySpan<byte> packet,
+        out uint sequence,
+        out uint frameVersion,
+        out uint baseVersion,
+        out bool isKeyFrame,
+        out uint packetConfigVersion,
+        out FrameDecodeStatus status)
+    {
+        var decodeSw = System.Diagnostics.Stopwatch.StartNew();
+        sequence = 0;
+        frameVersion = 0;
+        baseVersion = 0;
+        isKeyFrame = false;
+        packetConfigVersion = 0;
+        status = FrameDecodeStatus.Failed;
+
+        try
+        {
+            var r = new PacketReader(packet);
+            var kind = (VideoCodecKind)r.U8();
+            var flags = (VideoCodecFrameFlags)r.U8();
+            isKeyFrame = (flags & VideoCodecFrameFlags.KeyFrame) != 0;
+            bool hasConfigVer = (flags & VideoCodecFrameFlags.HasStreamConfigVersion) != 0;
+
+            sequence = r.U32();
+            int frameW = r.I32();
+            int frameH = r.I32();
+            frameVersion = r.U32();
+            baseVersion = r.U32();
+            packetConfigVersion = hasConfigVer ? r.U32() : 0;
+            var payload = r.Bytes();
+
+            if (!Enum.IsDefined(kind) || !TryValidateFrameDimensions(frameW, frameH, out int bufferBytes))
+            {
+                Interlocked.Increment(ref _decodeFailureCount);
+                status = FrameDecodeStatus.Failed;
+                DesyncDetected?.Invoke();
+                return Rectangle.Empty;
+            }
+
+            uint pendingConfigVersion;
+            lock (_renderLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    status = FrameDecodeStatus.Failed;
+                    return Rectangle.Empty;
+                }
+
+                if (_isPathReconnecting
+                    || (_enforceMinFrameSeq && sequence < _minAcceptedFrameSeqOnReconnect)
+                    || (_awaitingPostRecoveryConfig && (!hasConfigVer || packetConfigVersion <= _reconnectBaselineConfigVersion)))
+                {
+                    Interlocked.Increment(ref _rejectedStalePathFrames);
+                    status = FrameDecodeStatus.StalePath;
+                    return Rectangle.Empty;
+                }
+
+                if (hasConfigVer && packetConfigVersion < _streamConfigVersion)
+                {
+                    status = FrameDecodeStatus.StaleConfigVersion;
+                    return Rectangle.Empty;
+                }
+
+                if (isKeyFrame)
+                {
+                    if (hasConfigVer && packetConfigVersion > _streamConfigVersion)
+                        _streamConfigVersion = packetConfigVersion;
+                    if (_width != frameW || _height != frameH || _bitmap == null)
+                        Resize(frameW, frameH);
+                    pendingConfigVersion = _streamConfigVersion;
+                }
+                else
+                {
+                    if (hasConfigVer && packetConfigVersion != _streamConfigVersion)
+                    {
+                        status = FrameDecodeStatus.Desynced;
+                        DesyncDetected?.Invoke();
+                        return Rectangle.Empty;
+                    }
+                    if (!_hasValidBaseline || _canvasVersion != baseVersion || _width != frameW || _height != frameH)
+                    {
+                        status = FrameDecodeStatus.Desynced;
+                        DesyncDetected?.Invoke();
+                        return Rectangle.Empty;
+                    }
+                    pendingConfigVersion = _streamConfigVersion;
+                }
+            }
+
+            bool produced = false;
+            lock (_codecLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    status = FrameDecodeStatus.Failed;
+                    return Rectangle.Empty;
+                }
+
+                if (_videoDecoder == null || _videoDecoderKind != kind || _videoDecoderW != frameW || _videoDecoderH != frameH)
+                {
+                    _videoDecoder?.Dispose();
+                    _videoDecoder = MfVideoDecoder.TryCreate(kind, frameW, frameH);
+                    _videoDecoderKind = kind;
+                    _videoDecoderW = frameW;
+                    _videoDecoderH = frameH;
+                }
+
+                if (_videoDecoder == null)
+                {
+                    Interlocked.Increment(ref _decodeFailureCount);
+                    status = FrameDecodeStatus.Failed;
+                    DesyncDetected?.Invoke();
+                    return Rectangle.Empty;
+                }
+
+                if (_codecStagingBitmap == null
+                    || _codecStagingBuf == null
+                    || _codecStagingBuf.Length < bufferBytes
+                    || _codecStagingW != frameW
+                    || _codecStagingH != frameH)
+                {
+                    _codecStagingBitmap?.Dispose();
+                    _codecStagingBuf = GC.AllocateUninitializedArray<byte>(bufferBytes, pinned: true);
+                    _codecStagingPtr = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_codecStagingBuf));
+                    _codecStagingBitmap = new Bitmap(frameW, frameH, checked(frameW * 4), PixelFormat.Format32bppRgb, (IntPtr)_codecStagingPtr);
+                    _codecStagingW = frameW;
+                    _codecStagingH = frameH;
+                }
+
+                if (!_videoDecoder.DecodeFrameToBgra(payload, _codecStagingPtr, frameW * 4, frameW, frameH, out produced))
+                {
+                    Interlocked.Increment(ref _decodeFailureCount);
+                    status = FrameDecodeStatus.Failed;
+                    DesyncDetected?.Invoke();
+                    return Rectangle.Empty;
+                }
+
+                if (!produced)
+                {
+                    if (isKeyFrame)
+                    {
+                        lock (_renderLock)
+                        {
+                            if (Volatile.Read(ref _disposed) == 0
+                                && !_isPathReconnecting
+                                && !(_enforceMinFrameSeq && sequence < _minAcceptedFrameSeqOnReconnect)
+                                && !(_awaitingPostRecoveryConfig && (!hasConfigVer || packetConfigVersion <= _reconnectBaselineConfigVersion))
+                                && _streamConfigVersion == pendingConfigVersion)
+                            {
+                                if (_awaitingPostRecoveryConfig && hasConfigVer && packetConfigVersion > _reconnectBaselineConfigVersion)
+                                    _awaitingPostRecoveryConfig = false;
+                                _canvasVersion = frameVersion;
+                                _hasValidBaseline = true;
+                                if (sequence > _highestAcceptedFrameSeq)
+                                    _highestAcceptedFrameSeq = sequence;
+                            }
+                        }
+                    }
+                    status = FrameDecodeStatus.EmptyNoChange;
+                    return Rectangle.Empty;
+                }
+
+                lock (_renderLock)
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || _bufPtr == null)
+                    {
+                        status = FrameDecodeStatus.Failed;
+                        return Rectangle.Empty;
+                    }
+                    if (_isPathReconnecting
+                        || (_enforceMinFrameSeq && sequence < _minAcceptedFrameSeqOnReconnect)
+                        || (_awaitingPostRecoveryConfig && (!hasConfigVer || packetConfigVersion <= _reconnectBaselineConfigVersion)))
+                    {
+                        Interlocked.Increment(ref _rejectedStalePathFrames);
+                        status = FrameDecodeStatus.StalePath;
+                        return Rectangle.Empty;
+                    }
+                    if (_streamConfigVersion != pendingConfigVersion || _width != frameW || _height != frameH)
+                    {
+                        status = FrameDecodeStatus.StaleConfigVersion;
+                        return Rectangle.Empty;
+                    }
+
+                    (_buffer, _codecStagingBuf) = (_codecStagingBuf, _buffer);
+                    byte* tmpCodecPtr = _bufPtr;
+                    _bufPtr = _codecStagingPtr;
+                    _codecStagingPtr = tmpCodecPtr;
+                    (_bitmap, _codecStagingBitmap) = (_codecStagingBitmap, _bitmap);
+                    _codecStagingW = _width;
+                    _codecStagingH = _height;
+                    _drawFullDirty = true;
+                    _pendingDrawDirtyCount = 0;
+                    _pendingDrawMoveCount = 0;
+
+                    _canvasVersion = frameVersion;
+                    if (sequence > _highestAcceptedFrameSeq)
+                        _highestAcceptedFrameSeq = sequence;
+                    if (isKeyFrame)
+                    {
+                        _hasValidBaseline = true;
+                        if (_awaitingPostRecoveryConfig && hasConfigVer && packetConfigVersion > _reconnectBaselineConfigVersion)
+                            _awaitingPostRecoveryConfig = false;
                     }
                 }
             }
+
+            status = FrameDecodeStatus.Applied;
+            return new Rectangle(0, 0, frameW, frameH);
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Increment(ref _decodeFailureCount);
+            Log.Warn($"[FrameDecoder] 硬體視訊解碼失敗 (序號={sequence}): {ex.Message}");
+            status = FrameDecodeStatus.Failed;
+            DesyncDetected?.Invoke();
+            return Rectangle.Empty;
+        }
+        finally
+        {
             Volatile.Write(ref _lastDecodeDurationMs, (float)decodeSw.Elapsed.TotalMilliseconds);
         }
     }
@@ -551,8 +986,6 @@ internal sealed unsafe class FrameDecoder : IDisposable
         out FrameType frameType) =>
         DecodeFrame(packet, out sequence, out frameVersion, out baseVersion, out frameType, out _);
 
-    private readonly record struct DecodedTile(int X, int Y, int W, int H, byte[] Buffer);
-
     public Rectangle DecodeFrame(
         ReadOnlySpan<byte> packet,
         out uint sequence,
@@ -563,115 +996,145 @@ internal sealed unsafe class FrameDecoder : IDisposable
     public Rectangle DecodeFrame(ReadOnlySpan<byte> packet, out uint sequence) =>
         DecodeFrame(packet, out sequence, out _, out _, out _);
 
-    /// <summary>
-    /// 安全執行 Move Rectangles 平移操作，嚴格遵循 DXGI 規範，並對全部分支（單一、順序、衝突暫存）驗證邊界與整數溢位。
-    /// 若任一 MoveRectangle 非法（負座標、零/負寬高、越界或乘法溢位）則拒絕對非受控記憶體執行配置或複製並回傳 false。
-    /// </summary>
     internal bool ApplyMoveRectangles(IReadOnlyList<MoveRectangle> moves)
     {
         if (moves == null || moves.Count == 0) return true;
 
-        lock (_renderLock)
-        {
-            if (_disposed || _bufPtr == null || _width <= 0 || _height <= 0) return false;
-            int stride = checked(_width * 4);
+        int moveCount = moves.Count;
+        MoveRectangle[]? rented = null;
+        Span<MoveRectangle> moveSpan = moveCount <= 32
+            ? stackalloc MoveRectangle[moveCount]
+            : (rented = ArrayPool<MoveRectangle>.Shared.Rent(moveCount)).AsSpan(0, moveCount);
+        for (int i = 0; i < moveCount; i++) moveSpan[i] = moves[i];
 
-            for (int i = 0; i < moves.Count; i++)
+        try
+        {
+            lock (_renderLock)
             {
-                if (!TryValidateMoveRectangle(moves[i], _width, _height, out _, out _))
+                if (Volatile.Read(ref _disposed) != 0 || _bufPtr == null || _width <= 0 || _height <= 0) return false;
+                return ApplyMoveRectanglesOnBuffer(_bufPtr, _width, _height, moveSpan);
+            }
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<MoveRectangle>.Shared.Return(rented);
+        }
+    }
+
+    private static bool ApplyMoveRectanglesOnBuffer(byte* targetPtr, int frameWidth, int frameHeight, ReadOnlySpan<MoveRectangle> moves)
+    {
+        if (moves.IsEmpty) return true;
+        if (targetPtr == null || frameWidth <= 0 || frameHeight <= 0) return false;
+        int stride = checked(frameWidth * 4);
+
+        for (int i = 0; i < moves.Length; i++)
+        {
+            if (!TryValidateMoveRectangle(moves[i], frameWidth, frameHeight, out _, out _))
+                return false;
+        }
+
+        if (moves.Length == 1)
+        {
+            return ApplySingleMoveOnBuffer(targetPtr, frameWidth, frameHeight, moves[0], stride);
+        }
+
+        bool hasConflict = false;
+        for (int i = 0; i < moves.Length && !hasConflict; i++)
+        {
+            var dstI = moves[i].DestinationRect;
+            for (int j = 0; j < moves.Length; j++)
+            {
+                if (i == j) continue;
+                var srcJ = new Rectangle(
+                    moves[j].SourcePoint.X,
+                    moves[j].SourcePoint.Y,
+                    moves[j].DestinationRect.Width,
+                    moves[j].DestinationRect.Height);
+                if (dstI.IntersectsWith(srcJ))
+                {
+                    hasConflict = true;
+                    break;
+                }
+            }
+        }
+
+        if (!hasConflict)
+        {
+            for (int i = 0; i < moves.Length; i++)
+            {
+                if (!ApplySingleMoveOnBuffer(targetPtr, frameWidth, frameHeight, moves[i], stride))
                     return false;
             }
+            return true;
+        }
 
-            if (moves.Count == 1)
+        var scratch = new List<(byte[] buf, int rowBytes, Rectangle dst)>(moves.Length);
+        try
+        {
+            for (int i = 0; i < moves.Length; i++)
             {
-                return ApplySingleMove(moves[0], stride);
-            }
+                var m = moves[i];
+                if (!TryValidateMoveRectangle(m, frameWidth, frameHeight, out int rowBytes, out int byteCount))
+                    return false;
 
-            // 檢查多個 MoveRectangle 之間是否存在目的區域覆蓋其他來源區域的衝突
-            bool hasConflict = false;
-            for (int i = 0; i < moves.Count && !hasConflict; i++)
-            {
-                var dstI = moves[i].DestinationRect;
-                for (int j = 0; j < moves.Count; j++)
+                byte[] tmp = ArrayPool<byte>.Shared.Rent(byteCount);
+                scratch.Add((tmp, rowBytes, m.DestinationRect));
+
+                int h = m.DestinationRect.Height;
+                fixed (byte* pTmp = tmp)
                 {
-                    if (i == j) continue;
-                    var srcJ = new Rectangle(
-                        moves[j].SourcePoint.X,
-                        moves[j].SourcePoint.Y,
-                        moves[j].DestinationRect.Width,
-                        moves[j].DestinationRect.Height);
-                    if (dstI.IntersectsWith(srcJ))
+                    if (m.SourcePoint.X == 0 && rowBytes == stride)
                     {
-                        hasConflict = true;
-                        break;
+                        Buffer.MemoryCopy(targetPtr + (long)m.SourcePoint.Y * stride, pTmp, byteCount, byteCount);
                     }
-                }
-            }
-
-            if (!hasConflict)
-            {
-                for (int i = 0; i < moves.Count; i++)
-                {
-                    if (!ApplySingleMove(moves[i], stride))
-                        return false;
-                }
-                return true;
-            }
-
-            // 有衝突：先針對已驗證邊界與溢位之來源區域快照至池化暫存區，再安全寫回目的區域
-            var scratch = new List<(byte[] buf, int rowBytes, Rectangle dst)>(moves.Count);
-            try
-            {
-                for (int i = 0; i < moves.Count; i++)
-                {
-                    var m = moves[i];
-                    if (!TryValidateMoveRectangle(m, _width, _height, out int rowBytes, out int byteCount))
-                        return false;
-
-                    byte[] tmp = ArrayPool<byte>.Shared.Rent(byteCount);
-                    scratch.Add((tmp, rowBytes, m.DestinationRect));
-
-                    int h = m.DestinationRect.Height;
-                    fixed (byte* pTmp = tmp)
+                    else
                     {
                         for (int row = 0; row < h; row++)
                         {
-                            byte* s = _bufPtr + (long)(m.SourcePoint.Y + row) * stride + (long)m.SourcePoint.X * 4;
+                            byte* s = targetPtr + (long)(m.SourcePoint.Y + row) * stride + (long)m.SourcePoint.X * 4;
                             byte* d = pTmp + (long)row * rowBytes;
                             Buffer.MemoryCopy(s, d, rowBytes, rowBytes);
                         }
                     }
                 }
+            }
 
-                for (int i = 0; i < scratch.Count; i++)
+            for (int i = 0; i < scratch.Count; i++)
+            {
+                var (data, rowBytes, dst) = scratch[i];
+                fixed (byte* pData = data)
                 {
-                    var (data, rowBytes, dst) = scratch[i];
-                    fixed (byte* pData = data)
+                    if (dst.X == 0 && rowBytes == stride)
+                    {
+                        long totalBytes = (long)dst.Height * stride;
+                        Buffer.MemoryCopy(pData, targetPtr + (long)dst.Y * stride, totalBytes, totalBytes);
+                    }
+                    else
                     {
                         for (int row = 0; row < dst.Height; row++)
                         {
                             byte* s = pData + (long)row * rowBytes;
-                            byte* d = _bufPtr + (long)(dst.Y + row) * stride + (long)dst.X * 4;
+                            byte* d = targetPtr + (long)(dst.Y + row) * stride + (long)dst.X * 4;
                             Buffer.MemoryCopy(s, d, rowBytes, rowBytes);
                         }
                     }
                 }
-
-                return true;
             }
-            finally
+
+            return true;
+        }
+        finally
+        {
+            for (int i = 0; i < scratch.Count; i++)
             {
-                for (int i = 0; i < scratch.Count; i++)
-                {
-                    ArrayPool<byte>.Shared.Return(scratch[i].buf);
-                }
+                ArrayPool<byte>.Shared.Return(scratch[i].buf);
             }
         }
     }
 
-    private bool ApplySingleMove(MoveRectangle m, int stride)
+    private static bool ApplySingleMoveOnBuffer(byte* targetPtr, int frameWidth, int frameHeight, in MoveRectangle m, int stride)
     {
-        if (!TryValidateMoveRectangle(m, _width, _height, out int rowBytes, out _))
+        if (!TryValidateMoveRectangle(m, frameWidth, frameHeight, out int rowBytes, out _))
             return false;
 
         int srcX = m.SourcePoint.X;
@@ -680,23 +1143,28 @@ internal sealed unsafe class FrameDecoder : IDisposable
         int dstY = m.DestinationRect.Y;
         int h = m.DestinationRect.Height;
 
+        if (srcX == 0 && dstX == 0 && rowBytes == stride)
+        {
+            long totalBytes = (long)h * stride;
+            Buffer.MemoryCopy(targetPtr + (long)srcY * stride, targetPtr + (long)dstY * stride, totalBytes, totalBytes);
+            return true;
+        }
+
         if (dstY > srcY)
         {
-            // 向下平移：倒序拷貝，防止上一列覆寫下一列來源
             for (int row = h - 1; row >= 0; row--)
             {
-                byte* s = _bufPtr + (long)(srcY + row) * stride + (long)srcX * 4;
-                byte* d = _bufPtr + (long)(dstY + row) * stride + (long)dstX * 4;
+                byte* s = targetPtr + (long)(srcY + row) * stride + (long)srcX * 4;
+                byte* d = targetPtr + (long)(dstY + row) * stride + (long)dstX * 4;
                 Buffer.MemoryCopy(s, d, rowBytes, rowBytes);
             }
         }
         else
         {
-            // 向上平移或同一水平列：正序拷貝
             for (int row = 0; row < h; row++)
             {
-                byte* s = _bufPtr + (long)(srcY + row) * stride + (long)srcX * 4;
-                byte* d = _bufPtr + (long)(dstY + row) * stride + (long)dstX * 4;
+                byte* s = targetPtr + (long)(srcY + row) * stride + (long)srcX * 4;
+                byte* d = targetPtr + (long)(dstY + row) * stride + (long)dstX * 4;
                 Buffer.MemoryCopy(s, d, rowBytes, rowBytes);
             }
         }
@@ -709,7 +1177,7 @@ internal sealed unsafe class FrameDecoder : IDisposable
         fixed (byte* pData = data)
         {
             using var ms = new UnmanagedMemoryStream(pData, data.Length);
-            using var tileBmp = (Bitmap)Image.FromStream(ms);
+            using var tileBmp = (Bitmap)Image.FromStream(ms, useEmbeddedColorManagement: false, validateImageData: false);
             if (tileBmp.Width != w || tileBmp.Height != h)
                 throw new InvalidDataException($"JPEG 區塊尺寸不符: 預期 {w}x{h}，實際 {tileBmp.Width}x{tileBmp.Height}");
 
@@ -749,7 +1217,7 @@ internal sealed unsafe class FrameDecoder : IDisposable
         fixed (byte* pData = data)
         {
             using var ms = new UnmanagedMemoryStream(pData, data.Length);
-            using var tileBmp = (Bitmap)Image.FromStream(ms);
+            using var tileBmp = (Bitmap)Image.FromStream(ms, useEmbeddedColorManagement: false, validateImageData: false);
 
             int dw = tileBmp.Width;
             int dh = tileBmp.Height;
@@ -815,10 +1283,10 @@ internal sealed unsafe class FrameDecoder : IDisposable
                         byte* d = dst + (long)row * dstStride;
                         for (int col = 0, so = 0; col < w; col++, so += 3, d += 4)
                         {
-                            d[0] = rowBuf[so];     // B
-                            d[1] = rowBuf[so + 1]; // G
-                            d[2] = rowBuf[so + 2]; // R
-                            d[3] = 255;            // A
+                            d[0] = rowBuf[so];
+                            d[1] = rowBuf[so + 1];
+                            d[2] = rowBuf[so + 2];
+                            d[3] = 255;
                         }
                     }
                 }
@@ -830,38 +1298,413 @@ internal sealed unsafe class FrameDecoder : IDisposable
         }
     }
 
-    /// <summary>
-    /// 在指定的 Graphics 上繪製目前畫面（可縮放與保持比例）。
-    /// 1:1 像素映射時自動啟用極速 NearestNeighbor Blit，消除雙線性內插過濾開銷。
-    /// </summary>
-    public void DrawTo(Graphics g, Rectangle destRect)
+    private static void DecodeLz4TileToBuffer(int w, int h, ReadOnlySpan<byte> data, byte[] dest)
+    {
+        int expectedBytes = checked(w * h * 4);
+        int decompressed = Lz4Codec.Decompress(data, dest.AsSpan(0, expectedBytes));
+        if (decompressed != expectedBytes)
+            throw new InvalidDataException($"LZ4 區塊長度不符: 預期 {expectedBytes} bytes，實際 {decompressed} bytes");
+    }
+
+    internal bool TryUploadLatestFrameToD3D11(ID3D11DeviceContext ctx, ID3D11Texture2D dstTex, ref uint lastVersion, out int width, out int height)
     {
         lock (_renderLock)
         {
-            if (_bitmap != null)
+            width = _width;
+            height = _height;
+            if (Volatile.Read(ref _disposed) != 0 || _bufPtr == null || _width <= 0 || _height <= 0)
+                return false;
+
+            if (_canvasVersion != lastVersion || lastVersion == 0)
             {
-                if (destRect.Width == _width && destRect.Height == _height)
+                ctx.UpdateSubresource(dstTex, 0, new Box(0, 0, 0, _width, _height, 1), (IntPtr)_bufPtr, (uint)(_width * 4), 0);
+                lastVersion = _canvasVersion;
+            }
+            return true;
+        }
+    }
+
+    private bool SyncDrawSnapshot(
+        uint expectedPrevDrawVersion,
+        out int w,
+        out int h,
+        out Bitmap? drawBmp,
+        Span<Rectangle> dirtyOut,
+        out int dirtyCount,
+        out bool fullDirty,
+        out bool canIncremental,
+        out uint syncedVer)
+    {
+        dirtyCount = 0;
+        fullDirty = true;
+        canIncremental = false;
+        syncedVer = 0;
+
+        Span<MoveRectangle> deferredMoves = stackalloc MoveRectangle[MaxTrackedDrawMoveRects];
+        int deferredMoveCount = 0;
+        Span<Rectangle> deferredDirtyRects = stackalloc Rectangle[MaxTrackedDrawDirtyRects];
+        int deferredDirtyCount = 0;
+        byte[]? stagedDirtyBuf = null;
+        int stagedDirtyBytes = 0;
+
+        try
+        {
+            lock (_renderLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0 || _bitmap == null || _bufPtr == null || _width <= 0 || _height <= 0)
                 {
-                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
-                    g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+                    drawBmp = null;
+                    w = 0;
+                    h = 0;
+                    return false;
+                }
+
+                w = _width;
+                h = _height;
+                int neededBytes = checked(w * h * 4);
+                if (_drawBitmap == null || _drawW != w || _drawH != h || _drawBuffer == null || _drawBuffer.Length < neededBytes)
+                {
+                    _drawBitmap?.Dispose();
+                    _drawBuffer = GC.AllocateUninitializedArray<byte>(neededBytes, pinned: true);
+                    _drawPtr = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_drawBuffer));
+                    _drawBitmap = new Bitmap(w, h, checked(w * 4), PixelFormat.Format32bppRgb, (IntPtr)_drawPtr);
+                    _drawW = w;
+                    _drawH = h;
+                    _drawVersion = uint.MaxValue;
+                    _drawFullDirty = true;
+                    _pendingDrawDirtyCount = 0;
+                    _pendingDrawMoveCount = 0;
+                }
+
+                canIncremental = expectedPrevDrawVersion != 0
+                    && _drawVersion == expectedPrevDrawVersion
+                    && _canvasVersion != expectedPrevDrawVersion
+                    && !_drawFullDirty
+                    && (_pendingDrawDirtyCount > 0 || _pendingDrawMoveCount > 0)
+                    && _pendingDrawDirtyCount <= MaxTrackedDrawDirtyRects
+                    && _pendingDrawMoveCount <= MaxTrackedDrawMoveRects;
+
+                if (_drawVersion != _canvasVersion || _canvasVersion == 0)
+                {
+                    if (_drawFullDirty || _drawVersion == uint.MaxValue || _canvasVersion == 0)
+                    {
+                        Buffer.MemoryCopy(_bufPtr, _drawPtr, neededBytes, neededBytes);
+                        fullDirty = true;
+                        canIncremental = false;
+                    }
+                    else if (_pendingDrawMoveCount == 0)
+                    {
+                        int stride = checked(w * 4);
+                        int count = _pendingDrawDirtyCount;
+                        for (int i = 0; i < count; i++)
+                        {
+                            var r = _pendingDrawDirtyRects[i];
+                            int rowBytes = checked(r.Width * 4);
+                            long off = (long)r.Y * stride + (long)r.X * 4;
+                            if (r.X == 0 && r.Width == w)
+                            {
+                                long totalBytes = (long)r.Height * stride;
+                                Buffer.MemoryCopy(_bufPtr + off, _drawPtr + off, totalBytes, totalBytes);
+                            }
+                            else
+                            {
+                                for (int row = 0; row < r.Height; row++)
+                                {
+                                    Buffer.MemoryCopy(_bufPtr + off + (long)row * stride, _drawPtr + off + (long)row * stride, rowBytes, rowBytes);
+                                }
+                            }
+                            if (i < dirtyOut.Length) dirtyOut[i] = r;
+                        }
+                        dirtyCount = Math.Min(count, dirtyOut.Length);
+                        fullDirty = false;
+                    }
+                    else
+                    {
+                        long totalStagedLong = 0;
+                        for (int i = 0; i < _pendingDrawDirtyCount; i++)
+                        {
+                            var r = _pendingDrawDirtyRects[i];
+                            totalStagedLong += (long)r.Width * r.Height * 4L;
+                        }
+
+                        if (totalStagedLong <= MaxStagedDrawDirtyBytes)
+                        {
+                            stagedDirtyBytes = (int)totalStagedLong;
+                            deferredMoveCount = _pendingDrawMoveCount;
+                            for (int i = 0; i < deferredMoveCount; i++)
+                            {
+                                deferredMoves[i] = _pendingDrawMoveRects[i];
+                                if (dirtyCount < dirtyOut.Length)
+                                    dirtyOut[dirtyCount++] = deferredMoves[i].DestinationRect;
+                            }
+
+                            deferredDirtyCount = _pendingDrawDirtyCount;
+                            for (int i = 0; i < deferredDirtyCount; i++)
+                            {
+                                deferredDirtyRects[i] = _pendingDrawDirtyRects[i];
+                                if (dirtyCount < dirtyOut.Length)
+                                    dirtyOut[dirtyCount++] = deferredDirtyRects[i];
+                            }
+
+                            if (stagedDirtyBytes > 0)
+                            {
+                                stagedDirtyBuf = ArrayPool<byte>.Shared.Rent(stagedDirtyBytes);
+                                int stride = checked(w * 4);
+                                int writeOff = 0;
+                                fixed (byte* pStaged = stagedDirtyBuf)
+                                {
+                                    for (int i = 0; i < deferredDirtyCount; i++)
+                                    {
+                                        var r = deferredDirtyRects[i];
+                                        int rowBytes = checked(r.Width * 4);
+                                        long srcOff = (long)r.Y * stride + (long)r.X * 4;
+                                        if (r.X == 0 && r.Width == w)
+                                        {
+                                            long blockBytes = (long)r.Height * stride;
+                                            Buffer.MemoryCopy(_bufPtr + srcOff, pStaged + writeOff, blockBytes, blockBytes);
+                                            writeOff += (int)blockBytes;
+                                        }
+                                        else
+                                        {
+                                            for (int row = 0; row < r.Height; row++)
+                                            {
+                                                Buffer.MemoryCopy(_bufPtr + srcOff + (long)row * stride, pStaged + writeOff, rowBytes, rowBytes);
+                                                writeOff += rowBytes;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            fullDirty = false;
+                        }
+                        else
+                        {
+                            Buffer.MemoryCopy(_bufPtr, _drawPtr, neededBytes, neededBytes);
+                            fullDirty = true;
+                            canIncremental = false;
+                        }
+                    }
+                    _drawVersion = _canvasVersion;
+                    _pendingDrawDirtyCount = 0;
+                    _pendingDrawMoveCount = 0;
+                    _drawFullDirty = false;
                 }
                 else
                 {
-                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
-                    g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+                    fullDirty = false;
                 }
-                g.DrawImage(_bitmap, destRect, 0, 0, _width, _height, GraphicsUnit.Pixel);
+
+                syncedVer = _drawVersion;
+                drawBmp = _drawBitmap;
+                if (drawBmp == null) return false;
             }
-            else
+
+            if (deferredMoveCount > 0 && _drawPtr != null)
             {
-                g.Clear(Color.FromArgb(30, 30, 30));
+                if (!ApplyMoveRectanglesOnBuffer(_drawPtr, w, h, deferredMoves[..deferredMoveCount]))
+                {
+                    fullDirty = true;
+                    canIncremental = false;
+                }
+                else if (stagedDirtyBuf != null && deferredDirtyCount > 0)
+                {
+                    int stride = checked(w * 4);
+                    int readOff = 0;
+                    fixed (byte* pStaged = stagedDirtyBuf)
+                    {
+                        for (int i = 0; i < deferredDirtyCount; i++)
+                        {
+                            var r = deferredDirtyRects[i];
+                            int rowBytes = checked(r.Width * 4);
+                            long dstOff = (long)r.Y * stride + (long)r.X * 4;
+                            if (r.X == 0 && r.Width == w)
+                            {
+                                long blockBytes = (long)r.Height * stride;
+                                Buffer.MemoryCopy(pStaged + readOff, _drawPtr + dstOff, blockBytes, blockBytes);
+                                readOff += (int)blockBytes;
+                            }
+                            else
+                            {
+                                for (int row = 0; row < r.Height; row++)
+                                {
+                                    Buffer.MemoryCopy(pStaged + readOff, _drawPtr + dstOff + (long)row * stride, rowBytes, rowBytes);
+                                    readOff += rowBytes;
+                                }
+                            }
+                        }
+                    }
+                }
             }
+
+            return drawBmp != null;
+        }
+        finally
+        {
+            if (stagedDirtyBuf != null)
+                ArrayPool<byte>.Shared.Return(stagedDirtyBuf);
         }
     }
 
     /// <summary>
-    /// 截取目前遠端桌面畫面作為縮圖（用於辨識裝置與最近連線記錄）。
+    /// 在指定的 Graphics 上繪製目前畫面（可縮放與保持比例）。
+    /// 僅在微秒級快照複製期間持有 _renderLock，徹底解除 g.DrawImage 與 DecodeFrame 的鎖競爭。
     /// </summary>
+    public void DrawTo(Graphics g, Rectangle destRect) => DrawFullAndGetVersion(g, destRect);
+
+    internal uint DrawFullAndGetVersion(Graphics g, Rectangle destRect)
+    {
+        lock (_drawLock)
+        {
+            if (SyncDrawSnapshot(0, out int w, out int h, out var drawBmp, Span<Rectangle>.Empty, out _, out _, out _, out uint syncedVer)
+                && drawBmp != null && w > 0 && h > 0)
+            {
+                var prevComp = g.CompositingMode;
+                bool is1To1 = destRect.Width == w && destRect.Height == h;
+                var prevInterp = g.InterpolationMode;
+                var prevPixelOffset = g.PixelOffsetMode;
+                g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
+                try
+                {
+                    if (!is1To1)
+                    {
+                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                        g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+                    }
+                    g.DrawImage(drawBmp, destRect, 0, 0, w, h, GraphicsUnit.Pixel);
+                }
+                finally
+                {
+                    if (!is1To1)
+                    {
+                        g.InterpolationMode = prevInterp;
+                        g.PixelOffsetMode = prevPixelOffset;
+                    }
+                    g.CompositingMode = prevComp;
+                }
+                return syncedVer;
+            }
+
+            g.Clear(System.Drawing.Color.FromArgb(30, 30, 30));
+            return 0;
+        }
+    }
+
+    internal uint DrawIncrementalTo(Graphics g, Rectangle destRect, uint expectedPrevDrawVersion)
+    {
+        lock (_drawLock)
+        {
+            Span<Rectangle> dirtyBuf = stackalloc Rectangle[MaxTrackedDrawMoveRects + MaxTrackedDrawDirtyRects];
+            if (!SyncDrawSnapshot(expectedPrevDrawVersion, out int w, out int h, out var drawBmp, dirtyBuf, out int dirtyCount, out bool fullDirty, out bool canIncremental, out uint syncedVer)
+                || drawBmp == null || w <= 0 || h <= 0)
+            {
+                g.Clear(System.Drawing.Color.FromArgb(30, 30, 30));
+                return 0;
+            }
+
+            var prevComp = g.CompositingMode;
+            bool is1To1 = destRect.Width == w && destRect.Height == h;
+            var prevInterp = is1To1 ? default : g.InterpolationMode;
+            var prevPixelOffset = is1To1 ? default : g.PixelOffsetMode;
+            g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
+            try
+            {
+                if (!is1To1)
+                {
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                    g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+                }
+
+                if (canIncremental && !fullDirty && dirtyCount > 0)
+                {
+                    if (is1To1)
+                    {
+                        long totalRectArea = 0;
+                        if (dirtyCount > 1)
+                        {
+                            for (int i = 0; i < dirtyCount; i++)
+                                totalRectArea += (long)dirtyBuf[i].Width * dirtyBuf[i].Height;
+                        }
+                        if (dirtyCount > 1 && totalRectArea >= ((long)w * h * 85) / 100)
+                        {
+                            g.DrawImage(drawBmp, destRect, 0, 0, w, h, GraphicsUnit.Pixel);
+                        }
+                        else
+                        {
+                            for (int i = 0; i < dirtyCount; i++)
+                            {
+                                var r = dirtyBuf[i];
+                                g.DrawImage(
+                                    drawBmp,
+                                    new Rectangle(destRect.X + r.X, destRect.Y + r.Y, r.Width, r.Height),
+                                    r.X, r.Y, r.Width, r.Height,
+                                    GraphicsUnit.Pixel);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        float sx = (float)destRect.Width / w;
+                        float sy = (float)destRect.Height / h;
+                        int padX = Math.Max(4, (int)Math.Ceiling(sx) + 2);
+                        int padY = Math.Max(4, (int)Math.Ceiling(sy) + 2);
+                        Rectangle union = Rectangle.Empty;
+                        for (int i = 0; i < dirtyCount; i++)
+                        {
+                            var r = dirtyBuf[i];
+                            int left = destRect.X + (int)Math.Floor(r.X * sx) - padX;
+                            int top = destRect.Y + (int)Math.Floor(r.Y * sy) - padY;
+                            int right = destRect.X + (int)Math.Ceiling(r.Right * sx) + padX;
+                            int bottom = destRect.Y + (int)Math.Ceiling(r.Bottom * sy) + padY;
+                            var mapped = Rectangle.Intersect(Rectangle.FromLTRB(left, top, right, bottom), destRect);
+                            if (!mapped.IsEmpty)
+                            {
+                                union = union.IsEmpty ? mapped : Rectangle.Union(union, mapped);
+                            }
+                        }
+
+                        if (!union.IsEmpty)
+                        {
+                            long unionArea = (long)union.Width * union.Height;
+                            long destArea = (long)destRect.Width * destRect.Height;
+                            if (unionArea >= (destArea * 85) / 100)
+                            {
+                                g.DrawImage(drawBmp, destRect, 0, 0, w, h, GraphicsUnit.Pixel);
+                            }
+                            else
+                            {
+                                var state = g.Save();
+                                try
+                                {
+                                    g.SetClip(union);
+                                    g.DrawImage(drawBmp, destRect, 0, 0, w, h, GraphicsUnit.Pixel);
+                                }
+                                finally
+                                {
+                                    g.Restore(state);
+                                }
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    g.DrawImage(drawBmp, destRect, 0, 0, w, h, GraphicsUnit.Pixel);
+                }
+            }
+            finally
+            {
+                if (!is1To1)
+                {
+                    g.InterpolationMode = prevInterp;
+                    g.PixelOffsetMode = prevPixelOffset;
+                }
+                g.CompositingMode = prevComp;
+            }
+
+            return syncedVer;
+        }
+    }
+
     public Bitmap? CreateThumbnail(int thumbWidth = 240, int thumbHeight = 135)
     {
         lock (_renderLock)
@@ -886,11 +1729,37 @@ internal sealed unsafe class FrameDecoder : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         lock (_renderLock)
         {
             Cleanup();
+        }
+        lock (_decodeStagingLock)
+        {
+            _decodeStagingBitmap?.Dispose();
+            _decodeStagingBitmap = null;
+            _decodeStagingBuf = null;
+            _decodeStagingPtr = null;
+            _decodeStagingW = 0;
+            _decodeStagingH = 0;
+        }
+        lock (_drawLock)
+        {
+            _drawBitmap?.Dispose();
+            _drawBitmap = null;
+            _drawBuffer = null;
+            _drawPtr = null;
+        }
+        lock (_codecLock)
+        {
+            _videoDecoder?.Dispose();
+            _videoDecoder = null;
+            _codecStagingBitmap?.Dispose();
+            _codecStagingBitmap = null;
+            _codecStagingBuf = null;
+            _codecStagingPtr = null;
+            _codecStagingW = 0;
+            _codecStagingH = 0;
         }
     }
 }

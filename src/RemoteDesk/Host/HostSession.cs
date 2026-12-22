@@ -1,6 +1,9 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading.Channels;
 using RemoteDesk.Common;
 using RemoteDesk.Native;
 using RemoteDesk.Net;
@@ -75,6 +78,22 @@ internal sealed class HostSession : IDisposable
     private const int MaxInflight = 2; // 基礎雙影格管線化 (Base Dual-Buffer Pipelining)，維持低延遲並可在高 RTT 健康的 BDP 條件下受控擴展
     private const int MaxDynamicInflight = 6; // 高 RTT (>80ms) 且無壅塞/無掉包/BDP 充裕時之動態視窗上限
 
+    private const uint CREATE_WAITABLE_TIMER_MANUAL_RESET = 0x00000001;
+    private const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
+    private const uint TIMER_ALL_ACCESS = 0x001F0003;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateWaitableTimerExW(IntPtr lpTimerAttributes, string? lpTimerName, uint dwFlags, uint dwDesiredAccess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetWaitableTimerEx(IntPtr hTimer, ref long pDueTime, int lPeriod, IntPtr pfnCompletionRoutine, IntPtr lpArgToCompletionRoutine, IntPtr WakeContext, uint TolerableDelay);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
     private readonly SecureChannel _ch;
     private readonly IHostUi _ui;
     private readonly CancellationTokenSource _cts = new();
@@ -83,10 +102,22 @@ internal sealed class HostSession : IDisposable
     private readonly CursorTracker _cursor = new();
     private readonly InputThread _input = new();
     private readonly AutoResetEvent _ackEvent = new(false);
+    private readonly AutoResetEvent _videoSlotFreedEvent = new(false);
     private readonly ConcurrentQueue<Action> _captureActions = new();
     private readonly Stopwatch _clock = Stopwatch.StartNew();
 
     private readonly record struct InflightFrameEntry(long SentAtMs, ulong Generation);
+
+    private readonly record struct PendingVideoFrame(
+        uint Seq,
+        ulong Generation,
+        IMemoryOwner<byte> Owner,
+        int Length,
+        bool IsPendingConfigKeyframe,
+        uint StreamConfigVersion);
+
+    private enum ImeWorkKind : byte { ApplyBound = 0, ResetMode = 1 }
+    private readonly record struct ImeWorkItem(ImeWorkKind Kind, ImeState State);
 
     private sealed class BoundedSeqWindow
     {
@@ -123,7 +154,25 @@ internal sealed class HostSession : IDisposable
     }
 
     private readonly object _inflightLock = new();
-    private readonly object _videoSendOrderLock = new();
+    private readonly object _recoveryStateLock = new();
+    private readonly SemaphoreSlim _videoSendOrderGate = new(1, 1);
+    private CancellationTokenSource _videoSendEpochCts = new();
+    private long _recoveryEpochSeq;
+    private readonly Channel<PendingVideoFrame> _videoSendChannel = Channel.CreateBounded<PendingVideoFrame>(
+        new BoundedChannelOptions(1)
+        {
+            SingleReader = false,
+            SingleWriter = true,
+            FullMode = BoundedChannelFullMode.Wait
+        });
+    private readonly Channel<ImeWorkItem> _imeChannel = Channel.CreateBounded<ImeWorkItem>(
+        new BoundedChannelOptions(16)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.DropOldest
+        });
+
     private int _inflight;
     private readonly Dictionary<uint, InflightFrameEntry> _inflightFrames = new();
     private readonly LinkedList<long> _legacyInflightSentAt = new();
@@ -158,6 +207,10 @@ internal sealed class HostSession : IDisposable
     private readonly object _configAckLock = new();
     private uint _ackedConfigVersion;
     private uint _latestConfigVersion;
+    private uint _configKeyframeSentForVersion;
+    private uint _configKeyframeSendingVersion;
+    private long _configKeyframeSendStartAtMs;
+    private long _lastConfigKeyframeSentAtMs;
     private ViewerTelemetrySnapshot? _lastViewerTelemetry;
     private long _lastViewerTelemetryAtMs;
     private int _effectiveMaxInflight = MaxInflight;
@@ -168,20 +221,30 @@ internal sealed class HostSession : IDisposable
     private int _pathRecoveryCount;
     private uint _currentPathEpoch;
     private volatile bool _sessionClosed;
+    private volatile bool _peerSessionReady;
+    private long _lastInboundActivityTicks;
+    private volatile ProtocolCapabilities _peerCodecCapabilities;
+    private double _lastSentTransportWaitMs;
+    private int _asyncFramesSentInWindow;
+    private long _asyncFrameBytesInWindow;
+    private long _asyncLastFrameSentAtMs;
+    private double _asyncStallMsInWindow;
+    private int _videoSendActive;
+    private long _videoSendStartedTicks;
 
     public bool IsPathRecovering => _pathRecovering;
     public int PathRecoveryCount => Volatile.Read(ref _pathRecoveryCount);
     public uint CurrentPathEpoch => Volatile.Read(ref _currentPathEpoch);
     public bool IsClosedOrPeerDisconnected => _sessionClosed || _cts.IsCancellationRequested;
+    internal int PeerInactivityTimeoutMs { get; set; } = 10_000;
 
     public HostStreamTelemetry? LatestTelemetry { get; private set; }
 
-    // 輸入法綁定狀態（只在擷取執行緒存取）
+    // 輸入法綁定狀態（僅由背景 ImeWorker 存取）
     private ImeState? _boundIme;
     private ImeState? _lastReportedIme;
     private IntPtr _lastImeForeground;
     private long _imeGraceUntil;
-    private long _lastImePoll;
     private string _lastCaret = "";
 
     public string ViewerName { get; }
@@ -197,6 +260,7 @@ internal sealed class HostSession : IDisposable
     internal long ClockMsForTest => _clock.ElapsedMilliseconds;
     internal Action<uint, ulong>? BeforeVideoFrameSendHookForTest { get; set; }
     internal Func<byte[], bool>? VideoFrameSendTransportForTest { get; set; }
+    internal bool EnableHardwareVideoCodec { get; set; } = true;
 
     public HostSession(SecureChannel ch, ClientHello hello, string remoteAddress, IHostUi ui)
     {
@@ -208,6 +272,8 @@ internal sealed class HostSession : IDisposable
         AckMode = (hello.Capabilities & ProtocolCapabilities.FrameSeqAck) != 0
             ? FrameAckMode.Sequence
             : FrameAckMode.Legacy;
+        _peerCodecCapabilities = hello.Capabilities & (ProtocolCapabilities.VideoH264 | ProtocolCapabilities.VideoHevc | ProtocolCapabilities.TileLz4);
+        _lastInboundActivityTicks = Stopwatch.GetTimestamp();
     }
 
     public void Disconnect()
@@ -215,8 +281,8 @@ internal sealed class HostSession : IDisposable
         _sessionClosed = true;
         try
         {
-            var pkt = new PacketWriter((byte)HostMsg.Disconnect, 1).ToArray();
-            _ch.SendSync(pkt, timeoutMs: 300);
+            using var pw = PacketWriter.Rent((byte)HostMsg.Disconnect, 4);
+            _ch.SendSync(pw.WrittenMemory, timeoutMs: 300);
         }
         catch { }
         finally
@@ -228,13 +294,21 @@ internal sealed class HostSession : IDisposable
         }
     }
 
-    public Task SendClipboardAsync(string text) =>
-        _ch.TrySendAsync(new PacketWriter((byte)HostMsg.Clipboard).Str(text).ToArray());
+    public Task SendClipboardAsync(string text)
+    {
+        var w = PacketWriter.Rent((byte)HostMsg.Clipboard, 16 + (text?.Length ?? 0) * 3).Str(text);
+        var owner = w.DetachOwner(out int len);
+        return _ch.TrySendAsync(owner, len, highPriority: _peerSessionReady);
+    }
 
     public async Task RunAsync()
     {
+        Interlocked.Exchange(ref _lastInboundActivityTicks, Stopwatch.GetTimestamp());
         var captureThread = new Thread(CaptureLoop) { IsBackground = true, Name = "RemoteDesk-Capture", Priority = ThreadPriority.AboveNormal };
         captureThread.Start();
+        var videoSendTask = Task.Run(VideoSendLoopAsync);
+        var imeTask = Task.Run(ImeWorkerLoopAsync);
+        var watchdogTask = Task.Run(InactivityWatchdogLoopAsync);
         try
         {
             await ReceiveLoopAsync().ConfigureAwait(false);
@@ -249,14 +323,56 @@ internal sealed class HostSession : IDisposable
         }
         finally
         {
+            _sessionClosed = true;
             _cts.Cancel();
+            _videoSendChannel.Writer.TryComplete();
+            _imeChannel.Writer.TryComplete();
             _ackEvent.Set();
-            captureThread.Join(150);
+            _videoSlotFreedEvent.Set();
+            captureThread.Join(300);
+            try { await Task.WhenAll(videoSendTask, imeTask, watchdogTask).WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false); } catch { }
+            DrainPendingVideoFrames();
             ClearInflightOnShutdown();
             _input.Post(_injector.ReleaseAll);
             _input.Dispose();
             _ch.Dispose();
         }
+    }
+
+    private void DrainPendingVideoFrames()
+    {
+        while (_videoSendChannel.Reader.TryRead(out var item))
+        {
+            try { item.Owner.Dispose(); } catch { }
+        }
+    }
+
+    private async Task InactivityWatchdogLoopAsync()
+    {
+        var ct = _cts.Token;
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(250, ct).ConfigureAwait(false);
+                int timeoutMs = PeerInactivityTimeoutMs;
+                if (timeoutMs <= 0) continue;
+
+                double inactiveMs = Stopwatch.GetElapsedTime(Interlocked.Read(ref _lastInboundActivityTicks)).TotalMilliseconds;
+                int effectiveLimit = IsPathRecovering ? Math.Max(45_000, timeoutMs * 4) : timeoutMs;
+                if (inactiveMs >= effectiveLimit)
+                {
+                    Log.Warn($"[HostSession] HostSession Ping/Pong inactivity timeout ({inactiveMs:F0}ms >= {effectiveLimit}ms)");
+                    _sessionClosed = true;
+                    _cts.Cancel();
+                    _ackEvent.Set();
+                    _ch.Dispose();
+                    break;
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch { }
     }
 
     private int GetInflightCount()
@@ -553,47 +669,299 @@ internal sealed class HostSession : IDisposable
     internal VideoFrameSendOutcome SendRegisteredFrameForTest(uint frameSeq, ulong frameGen, byte[] serialized) =>
         SendRegisteredVideoFrame(frameSeq, frameGen, serialized);
 
+    private CancellationToken GetCurrentEpochToken()
+    {
+        lock (_recoveryStateLock)
+        {
+            return _videoSendEpochCts.Token;
+        }
+    }
+
     private VideoFrameSendOutcome SendRegisteredVideoFrame(uint frameSeq, ulong frameGen, byte[] serialized)
     {
         BeforeVideoFrameSendHookForTest?.Invoke(frameSeq, frameGen);
-        lock (_videoSendOrderLock)
+        CancellationToken epochCt;
+        CancellationTokenSource linkedCts;
+        lock (_recoveryStateLock)
         {
-            if (_cts.IsCancellationRequested)
-            {
-                RollbackUnqueuedFrameInflight(frameSeq, frameGen);
-                return VideoFrameSendOutcome.TransportFailed;
-            }
+            epochCt = _videoSendEpochCts.Token;
+            linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, epochCt);
+        }
 
-            lock (_inflightLock)
+        bool gateAcquired = false;
+        try
+        {
+            using (linkedCts)
             {
-                bool stillActive = !_pathRecovering && _inflightGeneration == frameGen && (AckMode == FrameAckMode.Sequence
-                    ? (_inflightFrames.TryGetValue(frameSeq, out var entry) && entry.Generation == frameGen)
-                    : _legacyInflightSentAt.Count > 0);
-                if (!stillActive)
+                _videoSendOrderGate.Wait(linkedCts.Token);
+                gateAcquired = true;
+
+                if (_cts.IsCancellationRequested)
                 {
-                    if (AckMode == FrameAckMode.Sequence && _inflightFrames.TryGetValue(frameSeq, out var e) && e.Generation == frameGen)
-                    {
-                        _inflightFrames.Remove(frameSeq);
-                        _staleSeqs.Add(frameSeq);
-                        _inflight = _inflightFrames.Count;
-                    }
-                    Interlocked.Increment(ref _supersededFrameSendSkippedCount);
+                    RollbackUnqueuedFrameInflight(frameSeq, frameGen);
+                    return VideoFrameSendOutcome.TransportFailed;
+                }
+
+                if (!ValidateGenerationOrMarkStale(frameSeq, frameGen))
+                {
                     return VideoFrameSendOutcome.SkippedStaleGeneration;
                 }
-            }
 
-            // _inflightLock 已於進入網路 I/O 前釋放，避免慢速傳輸阻塞 ReceiveLoop 的 ACK / NACK 處理；
-            // _videoSendOrderLock 僅序列化影像幀寫入順序，確保舊世代已進入 I/O 的影格必先完成，不致尾隨於新世代關鍵影格之後。
-            bool sent = VideoFrameSendTransportForTest != null
-                ? VideoFrameSendTransportForTest(serialized)
-                : Send(serialized);
-            if (!sent)
+                if (_ch.UnderlyingStream is ReliableUdpStream udp && udp.MaxInflightPackets > 0)
+                {
+                    while (udp.CurrentInflightPackets >= udp.MaxInflightPackets)
+                    {
+                        linkedCts.Token.ThrowIfCancellationRequested();
+                        if (linkedCts.Token.WaitHandle.WaitOne(5))
+                        {
+                            linkedCts.Token.ThrowIfCancellationRequested();
+                        }
+                    }
+                    if (!ValidateGenerationOrMarkStale(frameSeq, frameGen))
+                    {
+                        return VideoFrameSendOutcome.SkippedStaleGeneration;
+                    }
+                }
+
+                bool sent = VideoFrameSendTransportForTest != null
+                    ? VideoFrameSendTransportForTest(serialized)
+                    : SendWithToken(serialized, highPriority: false, _cts.Token);
+                if (!sent)
+                {
+                    if (epochCt.IsCancellationRequested && !_cts.IsCancellationRequested)
+                    {
+                        RollbackUnqueuedFrameInflight(frameSeq, frameGen);
+                        return VideoFrameSendOutcome.SkippedStaleGeneration;
+                    }
+                    RollbackUnqueuedFrameInflight(frameSeq, frameGen);
+                    return VideoFrameSendOutcome.TransportFailed;
+                }
+
+                return VideoFrameSendOutcome.Sent;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            RollbackUnqueuedFrameInflight(frameSeq, frameGen);
+            return _cts.IsCancellationRequested ? VideoFrameSendOutcome.TransportFailed : VideoFrameSendOutcome.SkippedStaleGeneration;
+        }
+        catch (ObjectDisposedException) when (!_cts.IsCancellationRequested)
+        {
+            RollbackUnqueuedFrameInflight(frameSeq, frameGen);
+            return VideoFrameSendOutcome.SkippedStaleGeneration;
+        }
+        finally
+        {
+            if (gateAcquired) _videoSendOrderGate.Release();
+        }
+    }
+
+    private async Task<VideoFrameSendOutcome> SendRegisteredVideoFramePooledAsync(PendingVideoFrame frame)
+    {
+        BeforeVideoFrameSendHookForTest?.Invoke(frame.Seq, frame.Generation);
+        CancellationToken epochCt;
+        CancellationTokenSource linkedCts;
+        lock (_recoveryStateLock)
+        {
+            epochCt = _videoSendEpochCts.Token;
+            linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, epochCt);
+        }
+
+        bool gateAcquired = false;
+        try
+        {
+            using (linkedCts)
             {
-                RollbackUnqueuedFrameInflight(frameSeq, frameGen);
-                return VideoFrameSendOutcome.TransportFailed;
-            }
+                await _videoSendOrderGate.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+                gateAcquired = true;
 
-            return VideoFrameSendOutcome.Sent;
+                if (_cts.IsCancellationRequested)
+                {
+                    RollbackUnqueuedFrameInflight(frame.Seq, frame.Generation);
+                    frame.Owner.Dispose();
+                    return VideoFrameSendOutcome.TransportFailed;
+                }
+
+                if (!ValidateGenerationOrMarkStale(frame.Seq, frame.Generation))
+                {
+                    frame.Owner.Dispose();
+                    return VideoFrameSendOutcome.SkippedStaleGeneration;
+                }
+
+                if (_ch.UnderlyingStream is ReliableUdpStream udp && udp.MaxInflightPackets > 0)
+                {
+                    while (udp.CurrentInflightPackets >= udp.MaxInflightPackets)
+                    {
+                        linkedCts.Token.ThrowIfCancellationRequested();
+                        await Task.Delay(5, linkedCts.Token).ConfigureAwait(false);
+                    }
+                    if (!ValidateGenerationOrMarkStale(frame.Seq, frame.Generation))
+                    {
+                        frame.Owner.Dispose();
+                        return VideoFrameSendOutcome.SkippedStaleGeneration;
+                    }
+                }
+
+                if (VideoFrameSendTransportForTest != null)
+                {
+                    byte[] copy = frame.Owner.Memory.Slice(0, frame.Length).ToArray();
+                    frame.Owner.Dispose();
+                    bool sentHook = VideoFrameSendTransportForTest(copy);
+                    if (!sentHook)
+                    {
+                        RollbackUnqueuedFrameInflight(frame.Seq, frame.Generation);
+                        return VideoFrameSendOutcome.TransportFailed;
+                    }
+                    return VideoFrameSendOutcome.Sent;
+                }
+
+                Interlocked.Exchange(ref _videoSendActive, 1);
+                Interlocked.Exchange(ref _videoSendStartedTicks, Stopwatch.GetTimestamp());
+                try
+                {
+                    await _ch.SendAsync(frame.Owner, frame.Length, highPriority: false, _cts.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _videoSendStartedTicks, 0);
+                    Interlocked.Exchange(ref _videoSendActive, 0);
+                    _videoSlotFreedEvent.Set();
+                }
+                return VideoFrameSendOutcome.Sent;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            frame.Owner.Dispose();
+            RollbackUnqueuedFrameInflight(frame.Seq, frame.Generation);
+            return _cts.IsCancellationRequested ? VideoFrameSendOutcome.TransportFailed : VideoFrameSendOutcome.SkippedStaleGeneration;
+        }
+        catch (ObjectDisposedException) when (!_cts.IsCancellationRequested && epochCt.IsCancellationRequested)
+        {
+            frame.Owner.Dispose();
+            RollbackUnqueuedFrameInflight(frame.Seq, frame.Generation);
+            return VideoFrameSendOutcome.SkippedStaleGeneration;
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            frame.Owner.Dispose();
+            RollbackUnqueuedFrameInflight(frame.Seq, frame.Generation);
+            if (!epochCt.IsCancellationRequested) _cts.Cancel();
+            return VideoFrameSendOutcome.TransportFailed;
+        }
+        finally
+        {
+            if (gateAcquired) _videoSendOrderGate.Release();
+        }
+    }
+
+    private bool ValidateGenerationOrMarkStale(uint frameSeq, ulong frameGen)
+    {
+        lock (_inflightLock)
+        {
+            bool stillActive = !_pathRecovering && _inflightGeneration == frameGen && (AckMode == FrameAckMode.Sequence
+                ? (_inflightFrames.TryGetValue(frameSeq, out var entry) && entry.Generation == frameGen)
+                : _legacyInflightSentAt.Count > 0);
+            if (stillActive) return true;
+
+            if (AckMode == FrameAckMode.Sequence && _inflightFrames.TryGetValue(frameSeq, out var e) && e.Generation == frameGen)
+            {
+                _inflightFrames.Remove(frameSeq);
+                _staleSeqs.Add(frameSeq);
+                _inflight = _inflightFrames.Count;
+            }
+            Interlocked.Increment(ref _supersededFrameSendSkippedCount);
+            return false;
+        }
+    }
+
+    private async Task VideoSendLoopAsync()
+    {
+        try
+        {
+            while (await _videoSendChannel.Reader.WaitToReadAsync(_cts.Token).ConfigureAwait(false))
+            {
+                while (_videoSendChannel.Reader.TryRead(out var item))
+                {
+                    _videoSlotFreedEvent.Set();
+                    var sendSw = Stopwatch.StartNew();
+                    bool isCfgKf = item.IsPendingConfigKeyframe && item.StreamConfigVersion == Volatile.Read(ref _latestConfigVersion);
+                    if (isCfgKf)
+                    {
+                        Volatile.Write(ref _configKeyframeSendStartAtMs, _clock.ElapsedMilliseconds);
+                        Volatile.Write(ref _configKeyframeSendingVersion, item.StreamConfigVersion);
+                    }
+                    VideoFrameSendOutcome outcome;
+                    try
+                    {
+                        outcome = await SendRegisteredVideoFramePooledAsync(item).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        if (isCfgKf)
+                        {
+                            Interlocked.CompareExchange(ref _configKeyframeSendingVersion, 0u, item.StreamConfigVersion);
+                        }
+                    }
+                    sendSw.Stop();
+
+                    if (outcome == VideoFrameSendOutcome.TransportFailed)
+                    {
+                        return;
+                    }
+                    if (outcome == VideoFrameSendOutcome.SkippedStaleGeneration)
+                    {
+                        if (item.IsPendingConfigKeyframe)
+                        {
+                            Interlocked.CompareExchange(ref _configKeyframeSentForVersion, 0u, item.StreamConfigVersion);
+                        }
+                        continue;
+                    }
+
+                    long sentDoneMs = _clock.ElapsedMilliseconds;
+                    Interlocked.Increment(ref _asyncFramesSentInWindow);
+                    Interlocked.Add(ref _asyncFrameBytesInWindow, item.Length);
+                    Volatile.Write(ref _asyncLastFrameSentAtMs, sentDoneMs);
+                    if (item.IsPendingConfigKeyframe && item.StreamConfigVersion == Volatile.Read(ref _latestConfigVersion))
+                    {
+                        Volatile.Write(ref _lastConfigKeyframeSentAtMs, sentDoneMs);
+                    }
+
+                    if (_ch.UnderlyingStream is not ReliableUdpStream udpStream)
+                    {
+                        Volatile.Write(ref _lastSentTransportWaitMs, sendSw.Elapsed.TotalMilliseconds);
+                        AddAsyncStallMs(sendSw.Elapsed.TotalMilliseconds);
+                    }
+                    else
+                    {
+                        double realWaitAndWriteMs = Math.Max(0.0, sendSw.Elapsed.TotalMilliseconds - udpStream.LastPacingWaitMs);
+                        if (_ch.LastQueueWaitMs >= 10f || udpStream.LastSemaphoreWaitMs >= 10 || udpStream.LastSocketWriteDurationMs >= 25f)
+                        {
+                            AddAsyncStallMs(realWaitAndWriteMs);
+                        }
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            Log.Warn($"[HostSession] VideoSendLoop 結束: {ex.Message}");
+        }
+    }
+
+    private readonly object _asyncMetricsLock = new();
+    private void AddAsyncStallMs(double ms)
+    {
+        lock (_asyncMetricsLock) { _asyncStallMsInWindow += ms; }
+    }
+    private double ConsumeAsyncStallMs()
+    {
+        lock (_asyncMetricsLock)
+        {
+            double v = _asyncStallMsInWindow;
+            _asyncStallMsInWindow = 0;
+            return v;
         }
     }
 
@@ -614,36 +982,67 @@ internal sealed class HostSession : IDisposable
     internal int ResetInflightForTest(string reason) => ResetInflightTracking(reason);
 
     /// <summary>
-    /// Phase 5-4：P2P 路徑失效重連開始時呼叫。
-    /// 先以 _videoSendOrderLock 確保進行中的影格寫入已完成並阻擋新影格排入，同時遞增 ACK 世代使所有舊路徑延遲 FrameAck 自動作廢；
-    /// 嚴禁重置單調遞增之 FrameSeq。
+    /// Phase 5-4 / M4 無鎖防死鎖修復：P2P 路徑失效重連開始時呼叫。
+    /// 絕不等待可能正阻塞在 ReliableUdpStream.WriteAsync 的 _videoSendOrderGate，
+    /// 改以取消 _videoSendEpochCts 立即中斷卡住的視訊發送，並立即推進 ACK 世代防止舊路徑延遲 ACK 生效。
     /// </summary>
+    private void DrainPendingVideoFramesWithRollback()
+    {
+        while (_videoSendChannel.Reader.TryRead(out var item))
+        {
+            RollbackUnqueuedFrameInflight(item.Seq, item.Generation);
+            if (item.IsPendingConfigKeyframe)
+            {
+                Interlocked.CompareExchange(ref _configKeyframeSentForVersion, 0u, item.StreamConfigVersion);
+            }
+            try { item.Owner.Dispose(); } catch { }
+        }
+    }
+
     public int BeginPathRecovery()
     {
-        lock (_videoSendOrderLock)
+        CancellationTokenSource oldEpochCts;
+        int cleared;
+        lock (_recoveryStateLock)
         {
             _pathRecovering = true;
-            int cleared = ResetInflightTracking("PathRecovery");
-            _ackEvent.Set();
-            return cleared;
+            _recoveryEpochSeq++;
+            cleared = ResetInflightTracking("PathRecovery");
+            DrainPendingVideoFramesWithRollback();
+            oldEpochCts = _videoSendEpochCts;
+            _videoSendEpochCts = new CancellationTokenSource();
         }
+        try { oldEpochCts.Cancel(); } catch { }
+        _ackEvent.Set();
+        _videoSlotFreedEvent.Set();
+        return cleared;
     }
 
     /// <summary>
     /// Phase 5-4：P2P 路徑切換成功後呼叫。
-    /// 恢復擷取管線、觸發遞增 StreamConfigVersion 與強制 Keyframe（不重置 FrameSeq），並重置 UDP 遙測視窗基準避免假性壅塞降級。
     /// </summary>
     public void CompletePathRecovery(uint newPathEpoch)
     {
-        lock (_videoSendOrderLock)
+        bool gateAcquired = false;
+        try
         {
-            Volatile.Write(ref _currentPathEpoch, newPathEpoch);
-            Interlocked.Increment(ref _pathRecoveryCount);
-            ResetInflightTracking("PathRecoveryComplete");
-            _pathRecovering = false;
-            Interlocked.Exchange(ref _pathRecoveryCompletedFlag, 1);
-            _keyframeRequested = true;
-            _ackEvent.Set();
+            gateAcquired = _videoSendOrderGate.Wait(250);
+            lock (_recoveryStateLock)
+            {
+                _recoveryEpochSeq++;
+                Volatile.Write(ref _currentPathEpoch, newPathEpoch);
+                Interlocked.Increment(ref _pathRecoveryCount);
+                ResetInflightTracking("PathRecoveryComplete");
+                _pathRecovering = false;
+                Interlocked.Exchange(ref _pathRecoveryCompletedFlag, 1);
+                _keyframeRequested = true;
+                _ackEvent.Set();
+                _videoSlotFreedEvent.Set();
+            }
+        }
+        finally
+        {
+            if (gateAcquired) _videoSendOrderGate.Release();
         }
     }
 
@@ -655,9 +1054,10 @@ internal sealed class HostSession : IDisposable
         {
             while (!ct.IsCancellationRequested)
             {
-                var msg = await _ch.ReceiveAsync(ct).ConfigureAwait(false);
-                if (msg.Length == 0) continue;
-                Dispatch(msg);
+                using var pkt = await _ch.ReceivePooledAsync(ct).ConfigureAwait(false);
+                Interlocked.Exchange(ref _lastInboundActivityTicks, Stopwatch.GetTimestamp());
+                if (pkt.Length == 0) continue;
+                Dispatch(pkt.Span);
             }
         }
         finally
@@ -667,9 +1067,10 @@ internal sealed class HostSession : IDisposable
         }
     }
 
-    private void Dispatch(byte[] msg)
+    private void Dispatch(ReadOnlySpan<byte> msg)
     {
-        var r = new PacketReader(msg.AsSpan(1));
+        _peerSessionReady = true;
+        var r = new PacketReader(msg[1..]);
         switch ((ViewerMsg)msg[0])
         {
             case ViewerMsg.Disconnect:
@@ -728,7 +1129,7 @@ internal sealed class HostSession : IDisposable
                 break;
             case ViewerMsg.FrameAck:
             {
-                HandleFrameAck(msg.AsSpan(1));
+                HandleFrameAck(msg[1..]);
                 break;
             }
             case ViewerMsg.SelectMonitor:
@@ -771,14 +1172,15 @@ internal sealed class HostSession : IDisposable
             }
             case ViewerMsg.RequestKeyframe:
                 _keyframeRequested = true;
-                // P1-03 + FrameSeq：顯式 NACK 重同步請求，原子清空現有世代 Inflight 並遞增世代以拒絕遲到舊 ACK。
                 ResetInflightTracking("RequestKeyframe");
-                _ackEvent.Set(); // 立即喚醒擷取迴圈產生 FullFrame 基準
+                _ackEvent.Set();
                 break;
             case ViewerMsg.Ping:
             {
                 var ts = r.I64();
-                _ = _ch.TrySendAsync(new PacketWriter((byte)HostMsg.Pong, 16).I64(ts).ToArray(), highPriority: true);
+                var pw = PacketWriter.Rent((byte)HostMsg.Pong, 16).I64(ts);
+                var owner = pw.DetachOwner(out int len);
+                _ = _ch.TrySendAsync(owner, len, highPriority: true);
                 break;
             }
             case ViewerMsg.Clipboard:
@@ -788,13 +1190,20 @@ internal sealed class HostSession : IDisposable
             {
                 var mode = (ImeSyncMode)r.U8();
                 _imeMode = mode;
-                _captureActions.Enqueue(() => { _boundIme = null; _lastReportedIme = null; });
+                _imeChannel.Writer.TryWrite(new ImeWorkItem(ImeWorkKind.ResetMode, default));
                 break;
             }
             case ViewerMsg.ImeSet:
             {
                 var s = MessageCodec.ReadIme(ref r);
-                _captureActions.Enqueue(() => ApplyBoundIme(s));
+                _imeChannel.Writer.TryWrite(new ImeWorkItem(ImeWorkKind.ApplyBound, s));
+                break;
+            }
+            case ViewerMsg.CodecCapabilities:
+            {
+                var caps = MessageCodec.ReadCodecCapabilities(ref r);
+                _peerCodecCapabilities = caps;
+                _ackEvent.Set();
                 break;
             }
             default:
@@ -803,22 +1212,54 @@ internal sealed class HostSession : IDisposable
         }
     }
 
-    // ---------------------------------------------------------------- 輸入法綁定
-    private void ApplyBoundIme(ImeState s)
+    // ---------------------------------------------------------------- 輸入法背景工作者（與擷取迴圈徹底解耦）
+    private async Task ImeWorkerLoopAsync()
     {
-        if (_imeMode != ImeSyncMode.Bound) return;
-        _boundIme = s;
-        _ime.Apply(s);
-        _imeGraceUntil = _clock.ElapsedMilliseconds + 400;
-        _lastReportedIme = s;
+        var ct = _cts.Token;
+        long nextPollMs = 0;
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                while (_imeChannel.Reader.TryRead(out var work))
+                {
+                    if (work.Kind == ImeWorkKind.ResetMode)
+                    {
+                        _boundIme = null;
+                        _lastReportedIme = null;
+                    }
+                    else if (work.Kind == ImeWorkKind.ApplyBound && _imeMode == ImeSyncMode.Bound)
+                    {
+                        _boundIme = work.State;
+                        await _ime.ApplyAsync(work.State, ct).ConfigureAwait(false);
+                        _imeGraceUntil = _clock.ElapsedMilliseconds + 400;
+                        _lastReportedIme = work.State;
+                    }
+                }
+
+                long now = _clock.ElapsedMilliseconds;
+                if (now >= nextPollMs)
+                {
+                    nextPollMs = now + 200;
+                    await PollImeAsync(ct).ConfigureAwait(false);
+                }
+
+                using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                waitCts.CancelAfter(200);
+                try { await _imeChannel.Reader.WaitToReadAsync(waitCts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            Log.Warn($"[HostSession] IME 背景工作者結束: {ex.Message}");
+        }
     }
 
-    private void PollIme()
+    private async Task PollImeAsync(CancellationToken ct)
     {
         long now = _clock.ElapsedMilliseconds;
-        if (now - _lastImePoll < 200) return;
-        _lastImePoll = now;
-
         if (_imeMode == ImeSyncMode.Local)
         {
             _ime.ForceAlphanumeric();
@@ -828,10 +1269,11 @@ internal sealed class HostSession : IDisposable
             {
                 _lastCaret = key;
                 var origin = _injector.Origin;
-                var w = new PacketWriter((byte)HostMsg.Caret, 16).Bool(caret != null);
+                var w = PacketWriter.Rent((byte)HostMsg.Caret, 16).Bool(caret != null);
                 if (caret != null) w.I32(caret.Value.Left - origin.X).I32(caret.Value.Top - origin.Y).I32(caret.Value.Height);
                 else w.I32(0).I32(0).I32(0);
-                Send(w.ToArray(), highPriority: true);
+                var owner = w.DetachOwner(out int len);
+                await _ch.TrySendAsync(owner, len, highPriority: _peerSessionReady, ct).ConfigureAwait(false);
             }
             return;
         }
@@ -846,18 +1288,17 @@ internal sealed class HostSession : IDisposable
 
         if (foregroundChanged && _boundIme is { } bound && !cur.Value.SameMode(bound))
         {
-            // 遠端切換到另一個視窗：維持綁定狀態，不讓輸入法狀態「跳掉」
-            _ime.Apply(bound);
-            _imeGraceUntil = now + 400;
+            await _ime.ApplyAsync(bound, ct).ConfigureAwait(false);
+            _imeGraceUntil = _clock.ElapsedMilliseconds + 400;
             return;
         }
 
         if (_lastReportedIme is not { } last || !cur.Value.SameMode(last) || cur.Value.KeyboardLayout != last.KeyboardLayout)
         {
-            // 使用者在遠端切換了中/英或鍵盤配置 → 成為新的綁定狀態並通知控制端同步本機
             _boundIme = cur;
             _lastReportedIme = cur;
-            Send(MessageCodec.Ime((byte)HostMsg.ImeState, cur.Value), highPriority: true);
+            var (owner, len) = MessageCodec.ImeRent((byte)HostMsg.ImeState, cur.Value);
+            await _ch.TrySendAsync(owner, len, highPriority: _peerSessionReady, ct).ConfigureAwait(false);
         }
     }
 
@@ -894,10 +1335,9 @@ internal sealed class HostSession : IDisposable
             return MaxInflight;
         }
 
-        // 加上少量編解碼與封包步調處理時間餘裕 (~12ms)，讓中等 RTT (45~79ms) 與高更新率 (60 FPS) 管線不再被硬鎖在 2 幀而卡頓
         double pipelineCycleSec = (rttMs + 12.0) / 1000.0;
         int desired = Math.Clamp((int)Math.Ceiling(Math.Max(1, targetFps) * pipelineCycleSec), MaxInflight, MaxDynamicInflight);
-        double budgetBytes = 192.0 * 1024.0; // 保守控制在 ReliableUDP MaxWindowSize (307KB) 與 TCP 256KB SO_SNDBUF 之下
+        double budgetBytes = 192.0 * 1024.0;
         if (estimatedBandwidthMbps > 0f)
         {
             double bdpBytes = estimatedBandwidthMbps * 125_000.0 * (rttMs / 1000.0);
@@ -910,12 +1350,16 @@ internal sealed class HostSession : IDisposable
         return Math.Clamp(Math.Min(desired, maxByBytes), MaxInflight, MaxDynamicInflight);
     }
 
-    private bool Send(byte[] data, bool highPriority = false)
+    private bool SendWithToken(byte[] data, bool highPriority, CancellationToken ct)
     {
         try
         {
-            _ch.SendAsync(data, highPriority, _cts.Token).GetAwaiter().GetResult();
+            _ch.SendAsync(data, highPriority && _peerSessionReady, ct).GetAwaiter().GetResult();
             return true;
+        }
+        catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
+        {
+            return false;
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
         {
@@ -924,22 +1368,94 @@ internal sealed class HostSession : IDisposable
         }
     }
 
+    private bool Send(byte[] data, bool highPriority = false) => SendWithToken(data, highPriority, _cts.Token);
+
+    private bool SendPooled((IMemoryOwner<byte> Owner, int Length) packet, bool highPriority)
+    {
+        try
+        {
+            _ch.SendAsync(packet.Owner, packet.Length, highPriority && _peerSessionReady, _cts.Token).GetAwaiter().GetResult();
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
+        {
+            packet.Owner.Dispose();
+            _cts.Cancel();
+            return false;
+        }
+    }
+
+    private static IntPtr CreatePacingTimer()
+    {
+        try
+        {
+            IntPtr h = CreateWaitableTimerExW(IntPtr.Zero, null, CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            if (h != IntPtr.Zero) return h;
+            return CreateWaitableTimerExW(IntPtr.Zero, null, CREATE_WAITABLE_TIMER_MANUAL_RESET, TIMER_ALL_ACCESS);
+        }
+        catch
+        {
+            return IntPtr.Zero;
+        }
+    }
+
+    private static void WaitHybridTicks(long targetTicks, IntPtr hTimer)
+    {
+        while (true)
+        {
+            long now = Stopwatch.GetTimestamp();
+            long remTicks = targetTicks - now;
+            if (remTicks <= 0) return;
+
+            double remMs = (remTicks * 1000.0) / Stopwatch.Frequency;
+            if (remMs < 0.2) return;
+
+            double waitMs = Math.Min(remMs, 15.0);
+            if (hTimer != IntPtr.Zero && waitMs >= 0.2)
+            {
+                long dueTime100Ns = -Math.Max(1_000L, (long)(waitMs * 10_000.0));
+                if (SetWaitableTimerEx(hTimer, ref dueTime100Ns, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0))
+                {
+                    WaitForSingleObject(hTimer, 20);
+                    continue;
+                }
+            }
+
+            if (remMs < 1.2) return;
+            Thread.Sleep(Math.Max(1, (int)(remMs - 0.5)));
+        }
+    }
+
     private void CaptureLoop()
     {
         Win32.timeBeginPeriod(1);
         Win32.SetThreadExecutionState(Win32.ES_CONTINUOUS | Win32.ES_DISPLAY_REQUIRED | Win32.ES_SYSTEM_REQUIRED);
+        IntPtr hPacingTimer = CreatePacingTimer();
         IScreenCapturer? cap = null;
         FrameEncoder? enc = null;
+        MfHardwareVideoEncoder? hwEnc = null;
+        bool hwEncFailed = false;
+        bool hwEncPrimed = false;
+        int hwConsecutiveNoOutput = 0;
+        int hwConsecutiveNoIdr = 0;
+        bool hwForceNextKeyframe = false;
+        bool prevGotFrame = false;
+        int hwEncW = 0, hwEncH = 0, hwEncFps = 0;
+        int consecutiveLargeMotionFrames = 0;
+        bool hwEncSlowFallback = false;
+        double hwEncodeEmaMs = 0;
+        int hwEncodeSamples = 0;
         AdaptiveResolutionController? adaptiveCtrl = null;
         List<MonitorInfo> monitors = MonitorsOverride?.Invoke() ?? MonitorEnumerator.GetMonitors();
         string selection = (monitors.FirstOrDefault(m => m.Primary) ?? monitors.FirstOrDefault())?.DeviceName ?? AllMonitors;
+        int monitorLayoutVersion = MonitorEnumerator.LayoutVersion;
         bool needRecreate = true;
-        long lastMonitorCheck = 0, lastFrameAt = -1000, lastCaptureAt = -1000;
+        long lastMonitorCheck = 0, lastFrameAt = -1000;
+        long nextCaptureDueTicks = Stopwatch.GetTimestamp();
         long lastSampleAt = 0, lastTelemetryPushAt = 0, lastTelemetryLogAt = 0;
         uint seq = 0;
         uint frameVersion = 0;
         uint streamConfigVersion = 0;
-        uint configKeyframeSentForVersion = 0;
         long configSentAt = 0;
         bool configRetrySent = false;
         bool hasCapturedOnce = false;
@@ -947,12 +1463,9 @@ internal sealed class HostSession : IDisposable
         int failures = 0;
         long dxgiRetryAt = 0;
 
-        // 遙測窗口計數器
-        int framesSentInWindow = 0;
         int capturesInWindow = 0;
         int captureNoUpdateInWindow = 0;
         int sourceUpdatesInWindow = 0;
-        long frameBytesInWindow = 0;
         double encodeMsInWindow = 0;
         double transportStallMsInWindow = 0;
         long dropsInWindow = 0;
@@ -990,18 +1503,45 @@ internal sealed class HostSession : IDisposable
         }
         SyncUdpTelemetryBaseline(_ch.UnderlyingStream as ReliableUdpStream);
 
+        void DisposeHwEncoder()
+        {
+            hwEnc?.Dispose();
+            hwEnc = null;
+            hwEncW = 0;
+            hwEncH = 0;
+            hwEncFps = 0;
+            hwEncPrimed = false;
+            hwConsecutiveNoOutput = 0;
+            hwConsecutiveNoIdr = 0;
+            hwForceNextKeyframe = false;
+            consecutiveLargeMotionFrames = 0;
+            hwEncodeEmaMs = 0;
+            hwEncodeSamples = 0;
+            if (cap is DxgiCapturer dx)
+            {
+                dx.SkipCpuReadbackForGpuEncoder = false;
+            }
+        }
+
         void TriggerConfigSwitch(AdaptiveDecision d, long ts)
         {
             if (enc == null || cap == null || adaptiveCtrl == null) return;
             streamConfigVersion++;
             Volatile.Write(ref _latestConfigVersion, streamConfigVersion);
             enc.ConfigureStreamResolution(d.Profile.StreamWidth, d.Profile.StreamHeight);
+            if (cap is DxgiCapturer dx)
+                dx.DirtyExpandPx = (d.Profile.StreamWidth != cap.Width || d.Profile.StreamHeight != cap.Height) ? 2 : 0;
+            DisposeHwEncoder();
+            hwEncSlowFallback = false;
             configSentAt = ts;
             configRetrySent = false;
-            configKeyframeSentForVersion = 0;
+            Volatile.Write(ref _configKeyframeSentForVersion, 0u);
+            Volatile.Write(ref _configKeyframeSendingVersion, 0u);
+            Volatile.Write(ref _configKeyframeSendStartAtMs, 0L);
+            Volatile.Write(ref _lastConfigKeyframeSentAtMs, 0L);
             pendingSwitchKeyframe = true;
             ResetInflightTracking("ConfigSwitch");
-            Send(MessageCodec.StreamConfig(
+            SendPooled(MessageCodec.StreamConfigRent(
                 streamConfigVersion,
                 cap.Width,
                 cap.Height,
@@ -1010,19 +1550,28 @@ internal sealed class HostSession : IDisposable
                 d.NewLevel,
                 adaptiveCtrl.Mode,
                 d.Reason), highPriority: true);
+            configSentAt = _clock.ElapsedMilliseconds;
+        }
+
+        uint ComputeTargetHwBitrateBps(int w, int h, int fps, int q, int qRed)
+        {
+            int effQ = q >= 95 ? q : Math.Max(20, q - qRed);
+            double pixelsPerSec = (double)w * h * Math.Clamp(fps, 15, 120);
+            double bppFactor = 0.04 + (effQ / 100.0) * 0.14; // ~3 Mbps - 18 Mbps @ 1080p60
+            return (uint)Math.Clamp(pixelsPerSec * bppFactor, 800_000, 28_000_000);
         }
 
         try
         {
             DesktopHelper.SyncThreadDesktop();
-            Send(MessageCodec.MonitorList(monitors, selection));
+            SendPooled(MessageCodec.MonitorListRent(monitors, selection), highPriority: true);
 
             try
             {
                 var wpBytes = DesktopHelper.GetDesktopWallpaperBytes();
                 if (wpBytes != null && wpBytes.Length > 0)
                 {
-                    Send(MessageCodec.Wallpaper(wpBytes));
+                    SendPooled(MessageCodec.WallpaperRent(wpBytes), highPriority: false);
                 }
             }
             catch (Exception ex)
@@ -1038,8 +1587,10 @@ internal sealed class HostSession : IDisposable
                     try { action(); } catch (Exception ex) { Log.Warn("擷取執行緒動作失敗: " + ex.Message); }
                 }
 
-                // 螢幕配置變更偵測（插拔螢幕、改解析度）
-                if (now - lastMonitorCheck > 1000)
+                bool checkMonitors = MonitorsOverride != null
+                    ? (now - lastMonitorCheck > 1000)
+                    : (MonitorEnumerator.ConsumeDisplayChanged(ref monitorLayoutVersion) || (now - lastMonitorCheck > 15_000));
+                if (checkMonitors)
                 {
                     lastMonitorCheck = now;
                     var m = MonitorsOverride?.Invoke() ?? MonitorEnumerator.GetMonitors();
@@ -1049,7 +1600,7 @@ internal sealed class HostSession : IDisposable
                         monitors = m;
                         if (selection != AllMonitors && monitors.All(x => x.DeviceName != selection))
                             selection = (monitors.FirstOrDefault(x => x.Primary) ?? monitors.FirstOrDefault())?.DeviceName ?? AllMonitors;
-                        Send(MessageCodec.MonitorList(monitors, selection));
+                        SendPooled(MessageCodec.MonitorListRent(monitors, selection), highPriority: true);
                         needRecreate = true;
                     }
                 }
@@ -1064,13 +1615,14 @@ internal sealed class HostSession : IDisposable
                         {
                             selection = req;
                             needRecreate = true;
-                            Send(MessageCodec.MonitorList(monitors, selection), highPriority: true);
+                            SendPooled(MessageCodec.MonitorListRent(monitors, selection), highPriority: true);
                         }
                     }
                 }
 
                 if (needRecreate || cap == null)
                 {
+                    DisposeHwEncoder();
                     cap?.Dispose();
                     cap = null;
                     var mon = selection == AllMonitors ? null : monitors.FirstOrDefault(x => x.DeviceName == selection);
@@ -1093,15 +1645,21 @@ internal sealed class HostSession : IDisposable
                     streamConfigVersion++;
                     Volatile.Write(ref _latestConfigVersion, streamConfigVersion);
                     lock (_configAckLock) { _ackedConfigVersion = streamConfigVersion; }
-                    configKeyframeSentForVersion = 0;
+                    Volatile.Write(ref _configKeyframeSentForVersion, 0u);
+                    Volatile.Write(ref _configKeyframeSendingVersion, 0u);
+                    Volatile.Write(ref _configKeyframeSendStartAtMs, 0L);
+                    Volatile.Write(ref _lastConfigKeyframeSentAtMs, 0L);
                     hasCapturedOnce = false;
                     pendingSwitchKeyframe = false;
+                    hwEncFailed = false;
+                    hwEncSlowFallback = false;
                     ResetInflightTracking("CapturerRecreate");
                     _cursor.Reset();
                     _lastCaret = "~";
-                    Send(new PacketWriter((byte)HostMsg.StreamInfo, 64)
-                        .Str(selection).I32(cap.Width).I32(cap.Height).I32(bounds.X).I32(bounds.Y).Str(cap.Name).ToArray(), highPriority: true);
-                    Send(MessageCodec.StreamConfig(
+                    var infoWriter = PacketWriter.Rent((byte)HostMsg.StreamInfo, 64)
+                        .Str(selection).I32(cap.Width).I32(cap.Height).I32(bounds.X).I32(bounds.Y).Str(cap.Name);
+                    SendPooled((infoWriter.DetachOwner(out int infoLen), infoLen), highPriority: true);
+                    SendPooled(MessageCodec.StreamConfigRent(
                         streamConfigVersion,
                         cap.Width,
                         cap.Height,
@@ -1114,7 +1672,6 @@ internal sealed class HostSession : IDisposable
                     needRecreate = false;
                 }
 
-                // 使用者切換解析度控制模式 (Auto / Original / Performance)
                 if (_requestedMode is { } reqMode && adaptiveCtrl != null)
                 {
                     _requestedMode = null;
@@ -1125,20 +1682,32 @@ internal sealed class HostSession : IDisposable
                     }
                 }
 
-                // 檢查 StreamConfigAck 是否逾時，若未回覆則重送一次後防卡死放行
                 uint currentAckedConfig;
                 lock (_configAckLock) { currentAckedConfig = _ackedConfigVersion; }
-                if (currentAckedConfig < streamConfigVersion && (now - configSentAt) >= 2000 && adaptiveCtrl != null && enc != null && cap != null)
+                uint curCfgKfSent = Volatile.Read(ref _configKeyframeSentForVersion);
+                long effectiveConfigSentAt = configSentAt;
+                bool cfgKfSendingNow = Volatile.Read(ref _configKeyframeSendingVersion) == streamConfigVersion;
+                if (curCfgKfSent == streamConfigVersion)
+                {
+                    long kfStartAt = Volatile.Read(ref _configKeyframeSendStartAtMs);
+                    long kfSentAt = Volatile.Read(ref _lastConfigKeyframeSentAtMs);
+                    long latestKfAt = Math.Max(kfStartAt, kfSentAt);
+                    if (latestKfAt > effectiveConfigSentAt) effectiveConfigSentAt = latestKfAt;
+                }
+                bool waitForSlowInFlightCfgKf = cfgKfSendingNow && (now - effectiveConfigSentAt) < 5000;
+                if (currentAckedConfig < streamConfigVersion && !waitForSlowInFlightCfgKf && (now - effectiveConfigSentAt) >= 2000 && adaptiveCtrl != null && enc != null && cap != null)
                 {
                     if (!configRetrySent)
                     {
                         configRetrySent = true;
-                        configSentAt = now;
-                        configKeyframeSentForVersion = 0;
+                        Volatile.Write(ref _configKeyframeSentForVersion, 0u);
+                        Volatile.Write(ref _configKeyframeSendingVersion, 0u);
+                        Volatile.Write(ref _configKeyframeSendStartAtMs, 0L);
+                        Volatile.Write(ref _lastConfigKeyframeSentAtMs, 0L);
                         pendingSwitchKeyframe = true;
                         ResetInflightTracking("ConfigSwitchRetry");
                         Log.Warn($"[HostSession] StreamConfig v{streamConfigVersion} ACK 逾時 (2000ms)，重送組態並重新發送 Keyframe。");
-                        Send(MessageCodec.StreamConfig(
+                        SendPooled(MessageCodec.StreamConfigRent(
                             streamConfigVersion,
                             cap.Width,
                             cap.Height,
@@ -1147,6 +1716,7 @@ internal sealed class HostSession : IDisposable
                             adaptiveCtrl.CurrentLevel,
                             adaptiveCtrl.Mode,
                             adaptiveCtrl.LastReason), highPriority: true);
+                        configSentAt = _clock.ElapsedMilliseconds;
                     }
                     else
                     {
@@ -1156,41 +1726,37 @@ internal sealed class HostSession : IDisposable
                     }
                 }
 
-                // 自適應解析度與遙測定期評估 (每 500ms 取樣一次，每 1000ms 或狀態切換時推送給 Viewer)
                 if (adaptiveCtrl != null && (now - lastSampleAt >= TelemetryWindowMs || lastSampleAt == 0))
                 {
                     double dtSec = lastSampleAt > 0 ? Math.Max(0.1, (now - lastSampleAt) / 1000.0) : 0.5;
                     lastSampleAt = now;
 
-                    float actualSendFps = (float)(framesSentInWindow / dtSec);
+                    int winFramesSent = Interlocked.Exchange(ref _asyncFramesSentInWindow, 0);
+                    long winFrameBytes = Interlocked.Exchange(ref _asyncFrameBytesInWindow, 0L);
+                    float actualSendFps = (float)(winFramesSent / dtSec);
                     float captureFps = (float)(capturesInWindow / dtSec);
                     float sourceFps = (float)(sourceUpdatesInWindow / dtSec);
                     lastActualSendFps = actualSendFps;
                     lastCaptureFps = captureFps;
                     lastSourceFps = sourceFps;
-                    if (framesSentInWindow > 0)
+                    if (winFramesSent > 0)
                     {
-                        lastAvgFrameSizeBytes = (int)(frameBytesInWindow / framesSentInWindow);
-                        lastAvgEncodeMs = (float)(encodeMsInWindow / framesSentInWindow);
+                        lastAvgFrameSizeBytes = (int)(winFrameBytes / winFramesSent);
+                        lastAvgEncodeMs = (float)(encodeMsInWindow / winFramesSent);
                     }
                     else
                     {
-                        // P1-04: 靜態桌面無影格送出時歸零，禁止永久鎖存上一張活躍影格之大小與編碼耗時
                         lastAvgFrameSizeBytes = 0;
                         lastAvgEncodeMs = 0f;
                     }
 
-                    bool isStreamActive = framesSentInWindow >= 2;
-                    int winFramesSent = framesSentInWindow;
-                    long winFrameBytes = frameBytesInWindow;
+                    bool isStreamActive = winFramesSent >= 2;
                     int winNoUpdate = captureNoUpdateInWindow;
-                    double winStallMs = transportStallMsInWindow;
+                    double winStallMs = transportStallMsInWindow + ConsumeAsyncStallMs();
 
-                    framesSentInWindow = 0;
                     capturesInWindow = 0;
                     captureNoUpdateInWindow = 0;
                     sourceUpdatesInWindow = 0;
-                    frameBytesInWindow = 0;
                     encodeMsInWindow = 0;
                     transportStallMsInWindow = 0;
                     long droppedDelta = dropsInWindow;
@@ -1209,7 +1775,7 @@ internal sealed class HostSession : IDisposable
                     float effectiveWaitMs = Math.Max(chWait.EffectiveWaitMs, udpWait.EffectiveWaitMs);
 
                     float udpLossRate = 0f, retransRate = 0f, arqSuccessRate = 100f;
-                    float inflightRatio;
+                    float inflightRatio = 0f;
                     int inflightPkts = GetInflightCount();
                     int curEffectiveMaxInflight = Volatile.Read(ref _effectiveMaxInflight);
                     int maxWin = curEffectiveMaxInflight;
@@ -1267,7 +1833,6 @@ internal sealed class HostSession : IDisposable
                         udpLossRate = dSent > 0 ? Math.Min(100f, (float)(dUniqueLost * 100.0 / dSent)) : 0f;
                         retransRate = dSent > 0 ? Math.Min(100f, (float)(dRetrans * 100.0 / dSent)) : 0f;
 
-                        // P1-04: 真實計算視窗內 ARQ 最終交付成功率（分離初始 UdpRawLossRate 與實際未恢復/反覆超時封包）
                         int agedUnacked = udp.GetAgedUnackedCount(minRetries: 2);
                         long unrecovered = dUnrecoverable + (dAcked == 0 && rtoDelta > 0 ? Math.Max(agedUnacked, rtoDelta) : agedUnacked);
                         long totalOutcomes = dAcked + unrecovered;
@@ -1298,13 +1863,13 @@ internal sealed class HostSession : IDisposable
                             lastEstimatedBwMbps = 0f;
                         }
                     }
-                    else
+                    int rawPending = _ch.PendingLowPriorityCount;
+                    int effectivePending = Math.Max(0, rawPending - Volatile.Read(ref _videoSendActive));
+                    if (udp == null)
                     {
                         lastPacingWaitMs = 0f;
                         lastSocketWriteMs = winFramesSent > 0 ? _ch.LastWriteDurationMs : 0f;
-                        // TCP 無 UDP 封包級滑動視窗佔用率；健康高 RTT 下僅因等待 FrameAck 使 _inflight/2=1.0 並非傳輸層壅塞，
-                        // 僅在通道實際出現寫入阻塞或排隊背壓時才將管線佔用納入 InflightRatio，避免誤觸發 hardStall 與鎖死動態管線擴展。
-                        bool tcpHasBackpressure = _ch.PendingLowPriorityCount > 0 || effectiveWaitMs >= 10f || _ch.LastWriteDurationMs >= 25f;
+                        bool tcpHasBackpressure = effectivePending > 0 || effectiveWaitMs >= 10f || _ch.LastWriteDurationMs >= 25f;
                         inflightRatio = tcpHasBackpressure
                             ? (float)GetInflightCount() / Math.Max(1, curEffectiveMaxInflight)
                             : 0f;
@@ -1317,7 +1882,7 @@ internal sealed class HostSession : IDisposable
 
                     bool hasTransportQueueSignal =
                         effectiveWaitMs >= 10f
-                        || _ch.PendingLowPriorityCount >= 1
+                        || effectivePending >= 1
                         || udpLossRate > 1.0f
                         || retransRate > 1.5f
                         || rtoDelta > 0
@@ -1330,7 +1895,7 @@ internal sealed class HostSession : IDisposable
                         droppedDelta > 0
                         || (winStallMs >= dtSec * 250.0 && hasTransportQueueSignal)
                         || (winNoUpdate == 0 && winStallMs >= dtSec * 80.0 && winFramesSent > 0 && actualSendFps < _maxFps * 0.85f && hasTransportQueueSignal)
-                        || ((effectiveWaitMs >= 20f || lastSocketWriteMs >= 30f || udpLossRate > 2.0f || retransRate > 2.5f || rtoDelta > 0 || _ch.PendingLowPriorityCount >= 2)
+                        || ((effectiveWaitMs >= 20f || lastSocketWriteMs >= 30f || udpLossRate > 2.0f || retransRate > 2.5f || rtoDelta > 0 || effectivePending >= 2)
                             && actualSendFps < _maxFps * 0.85f);
 
                     float transportWaitMs = isUdp ? Math.Max(effectiveWaitMs, lastSocketWriteMs) : effectiveWaitMs;
@@ -1343,7 +1908,7 @@ internal sealed class HostSession : IDisposable
                     var sample = new AdaptiveSample(
                         NowMs: now,
                         SendQueueWaitMs: transportWaitMs,
-                        SendQueuePending: _ch.PendingLowPriorityCount,
+                        SendQueuePending: effectivePending,
                         UdpRawLossRatePercent: udpLossRate,
                         RetransmissionRatePercent: retransRate,
                         ArqFinalSuccessRatePercent: arqSuccessRate,
@@ -1374,7 +1939,6 @@ internal sealed class HostSession : IDisposable
                             : (adaptiveCtrl.CongestionWarning || isTransportConstrained || transportWaitMs >= 100f || retransRate >= 5.0f || rtoDelta >= 2 || inflightRatio >= 0.60f)
                                 ? 5
                                 : 0;
-                    // 僅於非健康壅塞期間維持或升高衰減，網路恢復穩定後平滑解除；絕不覆寫使用者 _quality 或解析度模式
                     congestionQualityReduction = nextReduction > 0
                         ? nextReduction
                         : (isStreamIdle ? 0 : Math.Max(0, congestionQualityReduction - 5));
@@ -1383,7 +1947,7 @@ internal sealed class HostSession : IDisposable
                         rttMs,
                         _maxFps,
                         transportWaitMs,
-                        _ch.PendingLowPriorityCount,
+                        effectivePending,
                         udpLossRate,
                         retransRate,
                         rtoDelta,
@@ -1393,6 +1957,14 @@ internal sealed class HostSession : IDisposable
                         lastAvgFrameSizeBytes,
                         lastEstimatedBwMbps);
                     Volatile.Write(ref _effectiveMaxInflight, nextMaxInflight);
+
+                    if (hwEncSlowFallback && (isUdp || adaptiveCtrl.CongestionWarning || congestionQualityReduction > 0 || adaptiveCtrl.CurrentLevel != ResolutionLevel.Level0 || effectiveWaitMs >= 15f))
+                    {
+                        hwEncSlowFallback = false;
+                        consecutiveLargeMotionFrames = 0;
+                        hwEncodeSamples = 0;
+                        hwEncodeEmaMs = 0;
+                    }
 
                     var prof = adaptiveCtrl.CurrentProfile;
                     var telemetry = new HostStreamTelemetry
@@ -1405,12 +1977,12 @@ internal sealed class HostSession : IDisposable
                         StreamWidth = prof.StreamWidth,
                         StreamHeight = prof.StreamHeight,
                         Quality = _quality,
-                        EffectiveEncodingQuality = _lossless ? 100 : (_quality >= 95 ? _quality : Math.Max(20, _quality - congestionQualityReduction)),
+                        EffectiveEncodingQuality = _quality >= 95 ? _quality : Math.Max(20, _quality - congestionQualityReduction),
                         TargetFps = _maxFps,
                         ActualSendFps = lastActualSendFps,
                         ViewerRenderFps = telemetryRenderFps,
                         FrameDropCount = Interlocked.Read(ref _frameDropsTotal),
-                        SendQueuePending = _ch.PendingLowPriorityCount,
+                        SendQueuePending = effectivePending,
                         SendQueueWaitMs = effectiveWaitMs,
                         SendQueueWaitLastMs = waitLastMs,
                         SendQueueWaitMaxMs = effectiveWaitMs,
@@ -1464,21 +2036,19 @@ internal sealed class HostSession : IDisposable
                         }
                     }
 
-                    if (decision.Changed || adaptiveCtrl.CongestionWarning != lastCongestionWarning || now - lastTelemetryPushAt >= 1000)
+                    bool urgentTelemetry = decision.Changed || adaptiveCtrl.CongestionWarning != lastCongestionWarning;
+                    if (urgentTelemetry || (now - lastTelemetryPushAt >= 1000 && (Volatile.Read(ref _videoSendActive) == 0 || now - lastTelemetryPushAt >= 1500)))
                     {
                         lastCongestionWarning = adaptiveCtrl.CongestionWarning;
                         lastTelemetryPushAt = now;
-                        Send(MessageCodec.StreamTelemetry(telemetry), highPriority: true);
+                        SendPooled(MessageCodec.StreamTelemetryRent(telemetry), highPriority: true);
                     }
                 }
 
-                // 游標形狀
+                // 游標形狀（高優先權 Lane 0）
                 var cursorMsg = _cursor.Poll();
                 if (cursorMsg != null) Send(cursorMsg, highPriority: true);
-                PollIme();
 
-                // P0-03: 切換 StreamConfig 並送出首張 Keyframe 後、收到 Viewer StreamConfigAck 前，
-                // 嚴禁提前呼叫 cap.Capture() 或 enc.Encode()，避免消費 DXGI Dirty/Move rects 或污染 GDI 狀態
                 if (_pathRecovering)
                 {
                     _ackEvent.WaitOne(15);
@@ -1487,8 +2057,6 @@ internal sealed class HostSession : IDisposable
 
                 if (Interlocked.Exchange(ref _pathRecoveryCompletedFlag, 0) == 1)
                 {
-                    // Phase 5-4：路徑切換完成後維持 seq 單調遞增（不歸零），遞增 streamConfigVersion 隔離舊路徑影格，
-                    // 重置 UDP 遙測基準避免切換停頓造成假性壅塞降級，並送出 StreamConfig + Keyframe 重新建立視覺基準
                     SyncUdpTelemetryBaseline(_ch.UnderlyingStream as ReliableUdpStream);
                     if (cap != null && enc != null && adaptiveCtrl != null)
                     {
@@ -1497,9 +2065,14 @@ internal sealed class HostSession : IDisposable
                         pendingSwitchKeyframe = true;
                         configSentAt = now;
                         configRetrySent = false;
-                        configKeyframeSentForVersion = 0;
+                        Volatile.Write(ref _configKeyframeSentForVersion, 0u);
+                        Volatile.Write(ref _configKeyframeSendingVersion, 0u);
+                        Volatile.Write(ref _configKeyframeSendStartAtMs, 0L);
+                        Volatile.Write(ref _lastConfigKeyframeSentAtMs, 0L);
                         _keyframeRequested = true;
-                        Send(MessageCodec.StreamConfig(
+                        DisposeHwEncoder();
+                        hwEncSlowFallback = false;
+                        SendPooled(MessageCodec.StreamConfigRent(
                             streamConfigVersion,
                             cap.Width,
                             cap.Height,
@@ -1508,6 +2081,7 @@ internal sealed class HostSession : IDisposable
                             adaptiveCtrl.CurrentLevel,
                             adaptiveCtrl.Mode,
                             "PathRecovered"), highPriority: true);
+                        configSentAt = _clock.ElapsedMilliseconds;
                     }
                     lastFrameAt = now;
                 }
@@ -1515,24 +2089,25 @@ internal sealed class HostSession : IDisposable
                 uint ackedCfgBeforeCapture;
                 lock (_configAckLock) { ackedCfgBeforeCapture = _ackedConfigVersion; }
                 bool waitingForConfigAck = ackedCfgBeforeCapture < streamConfigVersion;
-                if (waitingForConfigAck && configKeyframeSentForVersion == streamConfigVersion)
+                curCfgKfSent = Volatile.Read(ref _configKeyframeSentForVersion);
+                if (waitingForConfigAck && curCfgKfSent == streamConfigVersion)
                 {
-                    long waitBudgetMs = Math.Clamp(2000 - (now - configSentAt), 5, 25);
+                    long effectiveCfgSentAt = Math.Max(configSentAt, Math.Max(Volatile.Read(ref _configKeyframeSendStartAtMs), Volatile.Read(ref _lastConfigKeyframeSentAtMs)));
+                    long waitBudgetMs = Math.Clamp(2000 - (now - effectiveCfgSentAt), 5, 25);
                     _ackEvent.WaitOne((int)waitBudgetMs);
                     continue;
                 }
 
-                // 流量控制：依 RTT 與 BDP 動態調整在途影格數 (基礎 MaxInflight=2，健康高 RTT 時安全擴展至上限 6 幀，避免高 RTT 鎖死 FPS)
                 int activeMaxInflight = Volatile.Read(ref _effectiveMaxInflight);
                 int curInflight = GetInflightCount();
                 if (curInflight >= activeMaxInflight)
                 {
-                    long waitLimit = 1200; // 適應性等待上限，兼顧網路抖動與暫態重傳
-                    if (now - lastFrameAt > waitLimit)
+                    long latestSentAt = Math.Max(lastFrameAt, Volatile.Read(ref _asyncLastFrameSentAtMs));
+                    long waitLimit = 1200;
+                    if (now - latestSentAt > waitLimit)
                     {
                         dropsInWindow++;
                         Interlocked.Increment(ref _frameDropsTotal);
-                        // 檢查關鍵影格冷卻時間 (Cooldown: 2500ms)，杜絕連續超時觸發連環關鍵影格風暴 (Cascading Keyframe Storm)
                         if (now - _lastKeyframeSentAt >= 2500)
                         {
                             Log.Warn($"[HostSession] 影格確認逾時 ({waitLimit}ms無回覆)，重置串流管線並請求關鍵影格 (Inflight={curInflight})");
@@ -1555,34 +2130,75 @@ internal sealed class HostSession : IDisposable
                     }
                 }
 
-                bool needConfigKeyframe = waitingForConfigAck && configKeyframeSentForVersion != streamConfigVersion;
+                bool needConfigKeyframe = waitingForConfigAck && curCfgKfSent != streamConfigVersion;
                 bool immediateSwitchFrame = (pendingSwitchKeyframe || needConfigKeyframe) && hasCapturedOnce;
-                int interval = 1000 / Math.Max(1, _maxFps);
-                long sinceLast = now - lastCaptureAt;
-                if (!immediateSwitchFrame && sinceLast < interval)
+                bool isUdpTransport = _ch.UnderlyingStream is ReliableUdpStream;
+                long sendStartedTicks = Interlocked.Read(ref _videoSendStartedTicks);
+                bool tcpWriteBusy = !isUdpTransport && sendStartedTicks != 0 && Stopwatch.GetElapsedTime(sendStartedTicks).TotalMilliseconds >= 15.0;
+                if (!immediateSwitchFrame && !needConfigKeyframe && (_videoSendChannel.Reader.Count > 0 || tcpWriteBusy))
                 {
-                    Thread.Sleep((int)Math.Min(interval - sinceLast, 15));
+                    var slotWaitSw = Stopwatch.StartNew();
+                    _videoSlotFreedEvent.WaitOne(15);
+                    slotWaitSw.Stop();
+                    sendStartedTicks = Interlocked.Read(ref _videoSendStartedTicks);
+                    tcpWriteBusy = !isUdpTransport && sendStartedTicks != 0 && Stopwatch.GetElapsedTime(sendStartedTicks).TotalMilliseconds >= 15.0;
+                    if (_videoSendChannel.Reader.Count > 0 || tcpWriteBusy)
+                    {
+                        transportStallMsInWindow += slotWaitSw.Elapsed.TotalMilliseconds;
+                        captureNoUpdateInWindow++;
+                        continue;
+                    }
+                }
+
+                double intervalTicks = (double)Stopwatch.Frequency / Math.Max(1, _maxFps);
+                bool isDxgiCap = cap is DxgiCapturer;
+                if (!immediateSwitchFrame)
+                {
+                    long curTs = Stopwatch.GetTimestamp();
+                    if ((!isDxgiCap || prevGotFrame) && curTs < nextCaptureDueTicks)
+                    {
+                        WaitHybridTicks(nextCaptureDueTicks, hPacingTimer);
+                        curTs = Stopwatch.GetTimestamp();
+                    }
+
+                    if (curTs - nextCaptureDueTicks > (long)(intervalTicks * 2.0))
+                        nextCaptureDueTicks = curTs + (long)intervalTicks;
+                    else
+                        nextCaptureDueTicks += (long)intervalTicks;
+                }
+
+                long capRecoveryEpoch = Volatile.Read(ref _recoveryEpochSeq);
+                if (_pathRecovering || Volatile.Read(ref _pathRecoveryCompletedFlag) != 0)
+                {
                     continue;
                 }
 
-                long captureStartAt = _clock.ElapsedMilliseconds;
+                int intervalMs = Math.Max(1, (int)Math.Round(1000.0 / Math.Max(1, _maxFps)));
+                bool firstCaptureBeforeThis = !hasCapturedOnce;
                 bool got;
                 try
                 {
-                    got = cap!.Capture(immediateSwitchFrame ? 0 : Math.Min(interval, 16));
+                    int capTimeoutMs = isDxgiCap ? (immediateSwitchFrame ? 0 : Math.Min(intervalMs, 16)) : 0;
+                    got = cap!.Capture(capTimeoutMs);
+                    prevGotFrame = got;
                     capturesInWindow++;
                     if (got)
                     {
                         hasCapturedOnce = true;
-                        lastCaptureAt = captureStartAt;
+                        if (firstCaptureBeforeThis)
+                        {
+                            nextCaptureDueTicks = Stopwatch.GetTimestamp() + (long)intervalTicks;
+                        }
                     }
                     failures = 0;
                 }
                 catch (Exception ex)
                 {
+                    prevGotFrame = false;
                     failures++;
                     Log.Warn($"擷取中斷（{cap?.Name}）：{ex.Message}");
                     if (cap is DxgiCapturer && failures >= 3) dxgiRetryAt = _clock.ElapsedMilliseconds + 10_000;
+                    DisposeHwEncoder();
                     cap?.Dispose();
                     cap = null;
                     DesktopHelper.SyncThreadDesktop();
@@ -1592,104 +2208,419 @@ internal sealed class HostSession : IDisposable
 
                 if (!hasCapturedOnce && !got)
                 {
+                    consecutiveLargeMotionFrames = 0;
                     captureNoUpdateInWindow++;
-                    if (_clock.ElapsedMilliseconds - captureStartAt < 4)
-                    {
-                        Thread.Sleep(Math.Clamp(interval / 3, 2, 8));
-                    }
                     continue;
                 }
 
+                if (_pathRecovering || Volatile.Read(ref _pathRecoveryCompletedFlag) != 0)
+                {
+                    continue;
+                }
+
+                bool forceKeyThisFrame = false;
                 if (immediateSwitchFrame || needConfigKeyframe)
                 {
                     enc!.RequestKeyframe();
+                    forceKeyThisFrame = true;
                     pendingSwitchKeyframe = false;
                 }
 
                 enc!.Quality = _quality;
                 enc.CongestionQualityReduction = congestionQualityReduction;
                 enc.Lossless = _lossless;
-                if (_keyframeRequested) { _keyframeRequested = false; enc.RequestKeyframe(); }
+                enc.PreferLz4ForLossless = (_peerCodecCapabilities & ProtocolCapabilities.TileLz4) != 0;
+                if (_keyframeRequested)
+                {
+                    _keyframeRequested = false;
+                    enc.RequestKeyframe();
+                    forceKeyThisFrame = true;
+                }
+
+                // 閒置 DXGI 短路：無新畫面、無強制 Keyframe 且無待補送圖塊時直接略過 FrameEncoder.Encode（零配置）
+                if (!got)
+                {
+                    consecutiveLargeMotionFrames = 0;
+                }
+                if (!got && !forceKeyThisFrame && !(_lossless && enc.HasReadyRefine(now)))
+                {
+                    captureNoUpdateInWindow++;
+                    continue;
+                }
+
+                // 決定是否使用硬體 H.264 / HEVC 編碼器
+                var peerCaps = _peerCodecCapabilities;
+                bool allowHwCodec = EnableHardwareVideoCodec
+                    && (peerCaps & (ProtocolCapabilities.VideoH264 | ProtocolCapabilities.VideoHevc)) != 0
+                    && !(_lossless && _quality >= 95)
+                    && !hwEncFailed
+                    && !hwEncSlowFallback
+                    && enc.StreamWidth >= 64
+                    && enc.StreamHeight >= 64;
+
+                uint ackedCfg;
+                lock (_configAckLock) { ackedCfg = _ackedConfigVersion; }
+                bool isPendingConfigKeyframe = ackedCfg < streamConfigVersion;
+
+                bool isLargeForHw = false;
+                if (allowHwCodec && got)
+                {
+                    if (cap is DxgiCapturer dxCur && dxCur.SkipCpuReadbackForGpuEncoder)
+                    {
+                        isLargeForHw = true;
+                    }
+                    else if (!forceKeyThisFrame && !isPendingConfigKeyframe && !cap.Frame.IsKeyFrame)
+                    {
+                        if (!cap.Frame.HasMetadata)
+                        {
+                            isLargeForHw = true;
+                        }
+                        else if (cap.Frame.DirtyRectangles is { Count: > 0 } dl)
+                        {
+                            long area = 0;
+                            for (int i = 0; i < dl.Count; i++) area += (long)dl[i].Width * dl[i].Height;
+                            isLargeForHw = area >= (long)(cap.Width * cap.Height * 0.15);
+                        }
+                    }
+                }
+                consecutiveLargeMotionFrames = isLargeForHw ? (consecutiveLargeMotionFrames + 1) : 0;
+
+                // 若為 DXGI 擷取且為局部小區塊更新 (<15% 畫面) 或 CPU 擷取的極小區塊，Tile/LZ4/JPEG 延遲更低；
+                // 僅在偵測到連續 >= 2 幀大面積動態（或已啟用 DXGI GPU 零拷貝紋理）時才惰性初始化 HW H.264/HEVC，避免 StaticIdle 產生 MFT/D3D11 執行緒。
+                bool useHwForThisFrame = false;
+                if (allowHwCodec && got && (hwEnc != null || consecutiveLargeMotionFrames >= 2))
+                {
+                    if (hwEnc == null || hwEncW != enc.StreamWidth || hwEncH != enc.StreamHeight || hwEncFps != _maxFps)
+                    {
+                        DisposeHwEncoder();
+                        VideoCodecKind? chosenKind = null;
+                        var hostHw = MfCodecProbe.ProbeHostHardwareEncoders();
+                        if ((peerCaps & hostHw & ProtocolCapabilities.VideoH264) != 0) chosenKind = VideoCodecKind.H264;
+                        else if ((peerCaps & hostHw & ProtocolCapabilities.VideoHevc) != 0) chosenKind = VideoCodecKind.Hevc;
+
+                        if (chosenKind.HasValue)
+                        {
+                            var dx = cap as DxgiCapturer;
+                            uint bps = ComputeTargetHwBitrateBps(enc.StreamWidth, enc.StreamHeight, _maxFps, _quality, congestionQualityReduction);
+                            bool canShareDxgi = dx != null;
+                            hwEnc = MfHardwareVideoEncoder.TryCreate(
+                                chosenKind.Value,
+                                enc.StreamWidth,
+                                enc.StreamHeight,
+                                _maxFps,
+                                bps,
+                                canShareDxgi ? dx!.Device : null,
+                                canShareDxgi ? dx!.Context : null);
+                            if (hwEnc != null)
+                            {
+                                hwEncW = enc.StreamWidth;
+                                hwEncH = enc.StreamHeight;
+                                hwEncFps = _maxFps;
+                                // SkipCpuReadbackForGpuEncoder 僅在第一張 IDR 順利產出且 SupportsGpuInput 為真時才啟用
+                            }
+                            else
+                            {
+                                hwEncFailed = true;
+                            }
+                        }
+                    }
+
+                    if (hwEnc != null)
+                    {
+                        if (cap is DxgiCapturer dx && dx.SkipCpuReadbackForGpuEncoder)
+                        {
+                            useHwForThisFrame = true;
+                        }
+                        else if (forceKeyThisFrame || isPendingConfigKeyframe || !hwEncPrimed || !cap.Frame.HasMetadata)
+                        {
+                            useHwForThisFrame = true;
+                        }
+                        else if (cap.Frame.DirtyRectangles is { Count: > 0 } dirtyList)
+                        {
+                            long area = 0;
+                            for (int i = 0; i < dirtyList.Count; i++) area += (long)dirtyList[i].Width * dirtyList[i].Height;
+                            useHwForThisFrame = area >= (long)(cap.Width * cap.Height * 0.15);
+                        }
+                    }
+                }
+                else if (!allowHwCodec && hwEnc != null)
+                {
+                    DisposeHwEncoder();
+                    forceKeyThisFrame = true;
+                    enc.RequestKeyframe();
+                }
 
                 var encSw = Stopwatch.StartNew();
-                var tiles = enc.Encode(cap.Frame, got, _clock.ElapsedMilliseconds, out var frameType, out var moveRects);
-                encSw.Stop();
+                IMemoryOwner<byte>? pktOwner = null;
+                int pktLen = 0;
+                bool isKeyFrameOut = false;
+                bool encodedOk = false;
 
-                bool hasUpdates = tiles.Count > 0 || (moveRects != null && moveRects.Count > 0);
-                if (hasUpdates)
+                if (useHwForThisFrame && hwEnc != null)
                 {
-                    sourceUpdatesInWindow++;
+                    uint targetBps = ComputeTargetHwBitrateBps(enc.StreamWidth, enc.StreamHeight, _maxFps, _quality, congestionQualityReduction);
+                    hwEnc.UpdateBitrate(targetBps);
+                    var dx = cap as DxgiCapturer;
+                    var gpuTex = (dx != null && dx.SkipCpuReadbackForGpuEncoder) ? dx.LastGpuTexture : null;
+                    bool hwCallOk = hwEnc.EncodeFrame(
+                        gpuTex,
+                        cap.Frame.Data,
+                        cap.Frame.Stride,
+                        cap.Width,
+                        cap.Height,
+                        forceKeyThisFrame || isPendingConfigKeyframe || cap.Frame.IsKeyFrame || !hwEncPrimed || hwForceNextKeyframe,
+                        out byte[]? hwBuf,
+                        out int hwLen,
+                        out bool hwIdr,
+                        out bool needMoreInput);
 
-                    uint ackedCfg;
-                    lock (_configAckLock) { ackedCfg = _ackedConfigVersion; }
-
-                    // 防禦性檢查：切換解析度尚未收到 StreamConfigAck 前，只允許送出新組態的首張 Keyframe
-                    bool isPendingConfigKeyframe = ackedCfg < streamConfigVersion;
-                    if (isPendingConfigKeyframe)
+                    if (!hwCallOk)
                     {
-                        if (frameType != FrameType.FullFrame || configKeyframeSentForVersion == streamConfigVersion)
+                        if (hwBuf != null) ArrayPool<byte>.Shared.Return(hwBuf);
+                        Log.Warn("[HostSession] 硬體視訊編碼器執行失敗，自動無縫退回 SIMD Tile/LZ4/JPEG 模式。");
+                        DisposeHwEncoder();
+                        hwEncFailed = true;
+                        enc.RequestKeyframe();
+                        forceKeyThisFrame = true;
+                        if (dx != null && cap.Frame.Data == IntPtr.Zero && !dx.ReadbackLastGpuTextureToCpu())
                         {
                             continue;
                         }
                     }
-
-                    uint currentBase = (frameType == FrameType.FullFrame) ? 0 : frameVersion;
-                    frameVersion = ++seq;
-
-                    if (frameType == FrameType.FullFrame)
+                    else if (hwBuf == null || hwLen <= 0)
                     {
-                        _lastKeyframeSentAt = now;
-                    }
-
-                    byte[] serialized = FrameEncoder.Serialize(seq, frameVersion, currentBase, frameType, enc.StreamWidth, enc.StreamHeight, moveRects, tiles, streamConfigVersion);
-                    encodeMsInWindow += encSw.Elapsed.TotalMilliseconds;
-
-                    long frameSentNow = _clock.ElapsedMilliseconds;
-                    Volatile.Write(ref _lastFrameSentAt, frameSentNow);
-                    ulong frameGen = RegisterSentFrameInflight(seq, frameSentNow);
-
-                    var sendSw = Stopwatch.StartNew();
-                    var sendOutcome = SendRegisteredVideoFrame(seq, frameGen, serialized);
-                    sendSw.Stop();
-                    if (sendOutcome == VideoFrameSendOutcome.TransportFailed)
-                    {
-                        break;
-                    }
-                    if (sendOutcome == VideoFrameSendOutcome.SkippedStaleGeneration)
-                    {
-                        continue;
-                    }
-
-                    if (isPendingConfigKeyframe)
-                    {
-                        configKeyframeSentForVersion = streamConfigVersion;
-                    }
-                    framesSentInWindow++;
-                    frameBytesInWindow += serialized.Length;
-                    // 僅於非 UDP 通道 (TCP 阻塞) 或 UDP 實際發生佇列等待/Socket背壓時才計入 stall，並扣除主動 Pacing 等待時間，
-                    // 避免健康通道的微步調平滑傳送誤觸發降級，同時確保真實 UDP Socket 背壓仍能被捕捉
-                    if (_ch.UnderlyingStream is not ReliableUdpStream udpStream)
-                    {
-                        transportStallMsInWindow += sendSw.Elapsed.TotalMilliseconds;
+                        if (hwBuf != null) ArrayPool<byte>.Shared.Return(hwBuf);
+                        hwConsecutiveNoOutput++;
+                        if (hwConsecutiveNoOutput > 4)
+                        {
+                            Log.Warn("[HostSession] 硬體視訊編碼器連續未輸出有效影格，退回 SIMD Tile/LZ4/JPEG 模式。");
+                            DisposeHwEncoder();
+                            hwEncFailed = true;
+                            enc.RequestKeyframe();
+                            forceKeyThisFrame = true;
+                            if (dx != null && cap.Frame.Data == IntPtr.Zero && !dx.ReadbackLastGpuTextureToCpu())
+                            {
+                                continue;
+                            }
+                        }
+                        else
+                        {
+                            hwForceNextKeyframe = !hwEncPrimed || isPendingConfigKeyframe || forceKeyThisFrame || needMoreInput;
+                            continue;
+                        }
                     }
                     else
                     {
-                        double realWaitAndWriteMs = Math.Max(0.0, sendSw.Elapsed.TotalMilliseconds - udpStream.LastPacingWaitMs);
-                        if (_ch.LastQueueWaitMs >= 10f || udpStream.LastSemaphoreWaitMs >= 10 || udpStream.LastSocketWriteDurationMs >= 25f)
+                        hwConsecutiveNoOutput = 0;
+                        try
                         {
-                            transportStallMsInWindow += realWaitAndWriteMs;
+                            if ((isPendingConfigKeyframe || !hwEncPrimed) && !hwIdr)
+                            {
+                                hwConsecutiveNoIdr++;
+                                hwForceNextKeyframe = true;
+                                _keyframeRequested = true;
+                                if (hwConsecutiveNoIdr > 4)
+                                {
+                                    Log.Warn("[HostSession] 硬體視訊編碼器未如期輸出 IDR 關鍵影格，退回 SIMD Tile/LZ4/JPEG 模式。");
+                                    DisposeHwEncoder();
+                                    hwEncFailed = true;
+                                    enc.RequestKeyframe();
+                                    forceKeyThisFrame = true;
+                                    if (dx != null && cap.Frame.Data == IntPtr.Zero && !dx.ReadbackLastGpuTextureToCpu())
+                                    {
+                                        continue;
+                                    }
+                                }
+                                else
+                                {
+                                    continue;
+                                }
+                            }
+                            else
+                            {
+                                hwConsecutiveNoIdr = 0;
+                                hwForceNextKeyframe = false;
+                                if (hwIdr)
+                                {
+                                    hwEncPrimed = true;
+                                    if (dx != null && hwEnc.SupportsGpuInput)
+                                    {
+                                        dx.SkipCpuReadbackForGpuEncoder = true;
+                                    }
+                                }
+
+                                sourceUpdatesInWindow++;
+                                uint nextSeq = ++seq;
+                                uint currentBase = hwIdr ? 0 : frameVersion;
+                                frameVersion = nextSeq;
+                                if (hwIdr) _lastKeyframeSentAt = now;
+                                isKeyFrameOut = hwIdr;
+                                (pktOwner, pktLen) = FrameEncoder.SerializeVideoCodecFramePooled(
+                                    hwEnc.CodecKind,
+                                    nextSeq,
+                                    frameVersion,
+                                    currentBase,
+                                    hwEnc.EncodedWidth,
+                                    hwEnc.EncodedHeight,
+                                    streamConfigVersion,
+                                    hwIdr,
+                                    configChanged: isPendingConfigKeyframe,
+                                    hwBuf.AsSpan(0, hwLen));
+                                if (_lossless && !cap.Frame.IsKeyFrame && !isPendingConfigKeyframe)
+                                {
+                                    long dirtyAreaRefine = 0;
+                                    if (cap.Frame.DirtyRectangles is { Count: > 0 } refRects)
+                                    {
+                                        for (int i = 0; i < refRects.Count; i++)
+                                            dirtyAreaRefine += (long)refRects[i].Width * refRects[i].Height;
+                                    }
+                                    if (isDxgiCap || (dirtyAreaRefine > 0 && dirtyAreaRefine < (long)(cap.Width * cap.Height * 0.70)))
+                                    {
+                                        enc.MarkExternalDirtyForRefine(cap.Frame.DirtyRectangles, cap.Width, cap.Height, now);
+                                    }
+                                }
+                                encodedOk = true;
+                            }
+                        }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(hwBuf);
                         }
                     }
-                    lastFrameAt = _clock.ElapsedMilliseconds;
+                }
+
+                if (!encodedOk && cap.Frame.Data == IntPtr.Zero && cap is DxgiCapturer dxCpuNeeded)
+                {
+                    dxCpuNeeded.ReadbackLastGpuTextureToCpu();
+                }
+
+                if (!encodedOk && cap.Frame.Data != IntPtr.Zero)
+                {
+                    uint nextSeqCandidate = seq + 1;
+                    bool encodedTile = enc.TryEncodeAndSerializePooled(
+                        cap.Frame,
+                        got,
+                        _clock.ElapsedMilliseconds,
+                        nextSeqCandidate,
+                        nextSeqCandidate,
+                        frameVersion, // placeholder, corrected below only if not FullFrame
+                        streamConfigVersion,
+                        out var frameType,
+                        out _,
+                        out pktOwner,
+                        out pktLen);
+
+                    if (encodedTile && pktOwner != null)
+                    {
+                        if (isPendingConfigKeyframe && (frameType != FrameType.FullFrame || Volatile.Read(ref _configKeyframeSentForVersion) == streamConfigVersion))
+                        {
+                            pktOwner.Dispose();
+                            pktOwner = null;
+                            continue;
+                        }
+
+                        // Patch baseVersion in header to 0 when FullFrame (offset 13 in VideoFrame payload: 1(type)+4(seq)+4(w)+4(h)+4(frameVer) = 17)
+                        if (frameType == FrameType.FullFrame)
+                        {
+                            BinaryPrimitives.WriteUInt32LittleEndian(pktOwner.Memory.Span.Slice(17, 4), 0u);
+                            _lastKeyframeSentAt = now;
+                            isKeyFrameOut = true;
+                        }
+                        if (got && hwEnc != null)
+                        {
+                            hwForceNextKeyframe = true;
+                        }
+                        seq = nextSeqCandidate;
+                        frameVersion = nextSeqCandidate;
+                        sourceUpdatesInWindow++;
+                        encodedOk = true;
+                    }
+                }
+
+                encSw.Stop();
+
+                if (encodedOk
+                    && useHwForThisFrame
+                    && !isUdpTransport
+                    && cap is not DxgiCapturer
+                    && !hwEncSlowFallback
+                    && hwEnc != null
+                    && hwEncPrimed
+                    && !adaptiveCtrl!.CongestionWarning
+                    && congestionQualityReduction == 0
+                    && adaptiveCtrl.CurrentLevel == ResolutionLevel.Level0
+                    && _ch.LastQueueWaitMs < 10f)
+                {
+                    double ms = encSw.Elapsed.TotalMilliseconds;
+                    hwEncodeEmaMs = hwEncodeSamples == 0 ? ms : (hwEncodeEmaMs * 0.7 + ms * 0.3);
+                    hwEncodeSamples++;
+                    double slowThresholdMs = Math.Max(14.0, (1000.0 / Math.Max(1, _maxFps)) * 0.85);
+                    if (hwEncodeSamples >= 4 && hwEncodeEmaMs > slowThresholdMs)
+                    {
+                        hwEncSlowFallback = true;
+                        DisposeHwEncoder();
+                        enc.RequestKeyframe();
+                        _keyframeRequested = true;
+                    }
+                }
+
+                if (encodedOk && pktOwner != null)
+                {
+                    encodeMsInWindow += encSw.Elapsed.TotalMilliseconds;
+
+                    ulong frameGen = 0;
+                    bool staleBeforeSend = false;
+                    lock (_recoveryStateLock)
+                    {
+                        if (_pathRecovering
+                            || Volatile.Read(ref _pathRecoveryCompletedFlag) != 0
+                            || Volatile.Read(ref _recoveryEpochSeq) != capRecoveryEpoch
+                            || streamConfigVersion != Volatile.Read(ref _latestConfigVersion))
+                        {
+                            staleBeforeSend = true;
+                        }
+                        else
+                        {
+                            long frameSentNow = _clock.ElapsedMilliseconds;
+                            Volatile.Write(ref _lastFrameSentAt, frameSentNow);
+                            frameGen = RegisterSentFrameInflight(seq, frameSentNow);
+                            lastFrameAt = frameSentNow;
+                            if (isPendingConfigKeyframe)
+                            {
+                                Volatile.Write(ref _configKeyframeSentForVersion, streamConfigVersion);
+                            }
+                        }
+                    }
+
+                    if (staleBeforeSend)
+                    {
+                        pktOwner.Dispose();
+                        continue;
+                    }
+
+                    var pending = new PendingVideoFrame(seq, frameGen, pktOwner, pktLen, isPendingConfigKeyframe, streamConfigVersion);
+                    if (!_videoSendChannel.Writer.TryWrite(pending))
+                    {
+                        try
+                        {
+                            _videoSendChannel.Writer.WriteAsync(pending, _cts.Token).AsTask().GetAwaiter().GetResult();
+                        }
+                        catch
+                        {
+                            RollbackUnqueuedFrameInflight(seq, frameGen);
+                            if (isPendingConfigKeyframe)
+                            {
+                                Interlocked.CompareExchange(ref _configKeyframeSentForVersion, 0u, streamConfigVersion);
+                            }
+                            pktOwner.Dispose();
+                            break;
+                        }
+                    }
+                    _ = isKeyFrameOut;
                 }
                 else
                 {
                     captureNoUpdateInWindow++;
-                    if (!got && _clock.ElapsedMilliseconds - captureStartAt < 4)
-                    {
-                        // DXGI Capture(timeoutMs) 已主動等候 GPU 更新，僅在極快返回 (例如 GDI 或游標) 時短暫休眠避免空轉
-                        Thread.Sleep(Math.Clamp(interval / 3, 2, 8));
-                    }
                 }
             }
         }
@@ -1700,7 +2631,9 @@ internal sealed class HostSession : IDisposable
         }
         finally
         {
+            DisposeHwEncoder();
             cap?.Dispose();
+            if (hPacingTimer != IntPtr.Zero) CloseHandle(hPacingTimer);
             Win32.SetThreadExecutionState(Win32.ES_CONTINUOUS);
             Win32.timeEndPeriod(1);
         }
@@ -1710,7 +2643,11 @@ internal sealed class HostSession : IDisposable
     {
         _sessionClosed = true;
         _cts.Cancel();
+        _videoSendChannel.Writer.TryComplete();
+        _imeChannel.Writer.TryComplete();
         _ackEvent.Set();
+        _videoSlotFreedEvent.Set();
+        DrainPendingVideoFrames();
         ClearInflightOnShutdown();
         _ch.Dispose();
     }

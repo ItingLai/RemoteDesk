@@ -22,7 +22,8 @@ internal sealed class IceGatheringOptions
 /// </summary>
 internal sealed class GatheredSocketBinding : IDisposable
 {
-    private bool _disposed;
+    private int _disposed;
+    private int _detached;
 
     public required string SocketId { get; init; }
     public required DiscoveredNetworkInterface Interface { get; init; }
@@ -33,21 +34,20 @@ internal sealed class GatheredSocketBinding : IDisposable
     public NatMappingObservation? NatObservation { get; set; }
     public bool IsLoopbackFallback { get; init; }
     public bool OwnsSocket { get; init; } = true;
-    public bool IsDetached { get; private set; }
-    public bool IsDisposed => _disposed;
+    public bool IsDetached => Volatile.Read(ref _detached) != 0;
+    public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     public Socket DetachSocket()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        IsDetached = true;
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        Interlocked.Exchange(ref _detached, 1);
         return Socket;
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        if (!IsDetached && OwnsSocket)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (Volatile.Read(ref _detached) == 0 && OwnsSocket)
         {
             try { Socket.Dispose(); } catch { }
         }
@@ -145,10 +145,12 @@ internal static class IceCandidateGatherer
 
         var interfaceTasks = interfaces.Select(async (iface, index) =>
         {
-            await concurrencyGate.WaitAsync(ct).ConfigureAwait(false);
+            bool gateAcquired = false;
             Socket? socket = null;
             try
             {
+                await concurrencyGate.WaitAsync(ct).ConfigureAwait(false);
+                gateAcquired = true;
                 if (ct.IsCancellationRequested) return;
 
                 socket = CreateConfiguredUdpSocket();
@@ -270,75 +272,93 @@ internal static class IceCandidateGatherer
             }
             finally
             {
-                concurrencyGate.Release();
+                if (gateAcquired)
+                    concurrencyGate.Release();
             }
         }).ToList();
 
-        await Task.WhenAll(interfaceTasks).ConfigureAwait(false);
-
-        // 必要時建立獨立的 127.0.0.1 Socket 供本機回環測試使用（與實體介面 Socket 分離）
-        if (options.IncludeLoopbackFallback && !ct.IsCancellationRequested)
+        try
         {
-            Socket? loSock = null;
-            try
+            await Task.WhenAll(interfaceTasks).ConfigureAwait(false);
+
+            // 必要時建立獨立的 127.0.0.1 Socket 供本機回環測試使用（與實體介面 Socket 分離）
+            if (options.IncludeLoopbackFallback && !ct.IsCancellationRequested)
             {
-                loSock = CreateConfiguredUdpSocket();
-                loSock.Bind(new IPEndPoint(IPAddress.Loopback, 0));
-                var loEp = (IPEndPoint)loSock.LocalEndPoint!;
-                string loSocketId = $"sock-lo-{Guid.NewGuid().ToString("N")[..6]}";
-                var loIface = new DiscoveredNetworkInterface
+                Socket? loSock = null;
+                try
                 {
-                    InterfaceId = "loopback-fallback",
-                    InterfaceName = "Loopback Fallback",
-                    InterfaceType = NetworkInterfaceType.Loopback,
-                    LocalIPv4 = IPAddress.Loopback,
-                    SubnetMask = IPAddress.Parse("255.0.0.0"),
-                    InterfaceMetric = 65000,
-                    InterfaceStatus = OperationalStatus.Up,
-                    IsVirtual = false,
-                    IsVpn = false,
-                    HasValidRoute = false,
-                    AssociatedSocketId = loSocketId
-                };
+                    loSock = CreateConfiguredUdpSocket();
+                    loSock.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                    var loEp = (IPEndPoint)loSock.LocalEndPoint!;
+                    string loSocketId = $"sock-lo-{Guid.NewGuid().ToString("N")[..6]}";
+                    var loIface = new DiscoveredNetworkInterface
+                    {
+                        InterfaceId = "loopback-fallback",
+                        InterfaceName = "Loopback Fallback",
+                        InterfaceType = NetworkInterfaceType.Loopback,
+                        LocalIPv4 = IPAddress.Loopback,
+                        SubnetMask = IPAddress.Parse("255.0.0.0"),
+                        InterfaceMetric = 65000,
+                        InterfaceStatus = OperationalStatus.Up,
+                        IsVirtual = false,
+                        IsVpn = false,
+                        HasValidRoute = false,
+                        AssociatedSocketId = loSocketId
+                    };
 
-                var loBinding = new GatheredSocketBinding
-                {
-                    SocketId = loSocketId,
-                    Interface = loIface,
-                    Socket = loSock,
-                    LocalEndPoint = loEp,
-                    IsLoopbackFallback = true
-                };
-                loSock = null;
+                    var loBinding = new GatheredSocketBinding
+                    {
+                        SocketId = loSocketId,
+                        Interface = loIface,
+                        Socket = loSock,
+                        LocalEndPoint = loEp,
+                        IsLoopbackFallback = true
+                    };
+                    loSock = null;
 
-                loBinding.Candidates.Add(new IceCandidate
-                {
-                    CandidateId = NewCandidateId(),
-                    Type = IceCandidateType.Host,
-                    AddressFamily = AddressFamily.InterNetwork,
-                    Protocol = "UDP",
-                    Ip = "127.0.0.1",
-                    Port = loEp.Port,
-                    LocalAddress = "127.0.0.1",
-                    LocalPort = loEp.Port,
-                    PublicAddress = "127.0.0.1",
-                    PublicPort = loEp.Port,
-                    InterfaceId = loIface.InterfaceId,
-                    SocketId = loSocketId,
-                    Priority = IceCandidate.ComputePriority(IceCandidateType.Host, 500),
-                    DiscoveryTimestamp = DateTime.UtcNow,
-                    ValidityStatus = CandidateValidityStatus.Valid
-                });
+                    loBinding.Candidates.Add(new IceCandidate
+                    {
+                        CandidateId = NewCandidateId(),
+                        Type = IceCandidateType.Host,
+                        AddressFamily = AddressFamily.InterNetwork,
+                        Protocol = "UDP",
+                        Ip = "127.0.0.1",
+                        Port = loEp.Port,
+                        LocalAddress = "127.0.0.1",
+                        LocalPort = loEp.Port,
+                        PublicAddress = "127.0.0.1",
+                        PublicPort = loEp.Port,
+                        InterfaceId = loIface.InterfaceId,
+                        SocketId = loSocketId,
+                        Priority = IceCandidate.ComputePriority(IceCandidateType.Host, 500),
+                        DiscoveryTimestamp = DateTime.UtcNow,
+                        ValidityStatus = CandidateValidityStatus.Valid
+                    });
 
-                lock (bindingsLock)
+                    lock (bindingsLock)
+                    {
+                        bindings.Add(loBinding);
+                    }
+                }
+                catch
                 {
-                    bindings.Add(loBinding);
+                    loSock?.Dispose();
                 }
             }
-            catch
+        }
+        catch
+        {
+            List<GatheredSocketBinding> toDispose;
+            lock (bindingsLock)
             {
-                loSock?.Dispose();
+                toDispose = bindings.ToList();
+                bindings.Clear();
             }
+            foreach (var b in toDispose)
+            {
+                try { b.Dispose(); } catch { }
+            }
+            throw;
         }
 
         // 彙整所有候選端點、STUN 紀錄、NAT 觀察與跨介面不同公網 IP 判斷 (真實雙 WAN 觀察)

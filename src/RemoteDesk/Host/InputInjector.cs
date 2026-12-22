@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using RemoteDesk.Common;
@@ -12,9 +13,27 @@ internal sealed class InputInjector
     private readonly HashSet<(ushort vk, ushort scan, bool ext)> _pressedKeys = new();
     private readonly HashSet<MouseButtonId> _pressedButtons = new();
     private readonly object _gate = new();
+    private long _originPacked;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern unsafe uint SendInput(uint nInputs, Win32.INPUT* pInputs, int cbSize);
 
     /// <summary>串流原點在虛擬桌面中的位置（目前選擇的螢幕左上角）。</summary>
-    public Point Origin { get; set; }
+    public Point Origin
+    {
+        get
+        {
+            long packed = Volatile.Read(ref _originPacked);
+            return new Point((int)(packed >> 32), (int)(packed & 0xFFFFFFFF));
+        }
+        set
+        {
+            long packed = ((long)value.X << 32) | (uint)value.Y;
+            Volatile.Write(ref _originPacked, packed);
+        }
+    }
+
+    internal static void InvalidateVirtualScreenCache() => MonitorEnumerator.OnDisplaySettingsChanged();
 
     // 需要以虛擬鍵碼（而非掃描碼）注入的按鍵
     private static bool UseVirtualKey(ushort vk, ushort scan) =>
@@ -46,24 +65,41 @@ internal sealed class InputInjector
     }
 
     /// <summary>以 Unicode 字元輸入文字（本機輸入法模式使用）。</summary>
-    public void Text(string text)
+    public unsafe void Text(string text)
     {
         if (string.IsNullOrEmpty(text)) return;
-        var inputs = new List<Win32.INPUT>(text.Length * 2);
-        foreach (var ch in text)
+        int maxCount = text.Length * 2;
+        Win32.INPUT[]? rented = null;
+        Span<Win32.INPUT> buffer = maxCount <= 64
+            ? stackalloc Win32.INPUT[64]
+            : (rented = ArrayPool<Win32.INPUT>.Shared.Rent(maxCount));
+        try
         {
-            if (ch == '\r') continue;
-            if (ch == '\n')
+            int count = 0;
+            foreach (var ch in text)
             {
-                // Enter 以實體鍵送出，相容性較好
-                inputs.Add(KeyInput(0x0D, 0x1C, false));
-                inputs.Add(KeyInput(0x0D, 0x1C, true));
-                continue;
+                if (ch == '\r') continue;
+                if (ch == '\n')
+                {
+                    buffer[count++] = KeyInput(0x0D, 0x1C, false);
+                    buffer[count++] = KeyInput(0x0D, 0x1C, true);
+                    continue;
+                }
+                buffer[count++] = new Win32.INPUT { type = Win32.INPUT_KEYBOARD, u = new Win32.INPUTUNION { ki = new Win32.KEYBDINPUT { wScan = ch, dwFlags = Win32.KEYEVENTF_UNICODE, dwExtraInfo = Protocol.InjectedMarker } } };
+                buffer[count++] = new Win32.INPUT { type = Win32.INPUT_KEYBOARD, u = new Win32.INPUTUNION { ki = new Win32.KEYBDINPUT { wScan = ch, dwFlags = Win32.KEYEVENTF_UNICODE | Win32.KEYEVENTF_KEYUP, dwExtraInfo = Protocol.InjectedMarker } } };
             }
-            inputs.Add(new Win32.INPUT { type = Win32.INPUT_KEYBOARD, u = new Win32.INPUTUNION { ki = new Win32.KEYBDINPUT { wScan = ch, dwFlags = Win32.KEYEVENTF_UNICODE, dwExtraInfo = Protocol.InjectedMarker } } });
-            inputs.Add(new Win32.INPUT { type = Win32.INPUT_KEYBOARD, u = new Win32.INPUTUNION { ki = new Win32.KEYBDINPUT { wScan = ch, dwFlags = Win32.KEYEVENTF_UNICODE | Win32.KEYEVENTF_KEYUP, dwExtraInfo = Protocol.InjectedMarker } } });
+            if (count > 0)
+            {
+                fixed (Win32.INPUT* pInputs = buffer)
+                {
+                    SendInput((uint)count, pInputs, InputSize);
+                }
+            }
         }
-        if (inputs.Count > 0) Win32.SendInput((uint)inputs.Count, inputs.ToArray(), InputSize);
+        finally
+        {
+            if (rented != null) ArrayPool<Win32.INPUT>.Shared.Return(rented);
+        }
     }
 
     private static Win32.INPUT KeyInput(ushort vk, ushort scan, bool up) => new()
@@ -117,10 +153,9 @@ internal sealed class InputInjector
         Send(new Win32.INPUT { type = Win32.INPUT_MOUSE, u = new Win32.INPUTUNION { mi = mi } });
     }
 
-    private static void Send(Win32.INPUT input)
+    private static unsafe void Send(Win32.INPUT input)
     {
-        var arr = new[] { input };
-        if (Win32.SendInput(1, arr, InputSize) == 0)
+        if (SendInput(1, &input, InputSize) == 0)
         {
             var err = Marshal.GetLastWin32Error();
             if (err != 0) Log.Warn($"SendInput 失敗 (錯誤 {err})，可能目標視窗權限較高（請以系統管理員執行）或位於安全桌面");

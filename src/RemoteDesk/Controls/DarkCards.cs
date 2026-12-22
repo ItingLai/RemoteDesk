@@ -505,6 +505,7 @@ internal sealed class DeviceThumbnailCard : Panel
     private readonly Action<string> _onRemove;
     private readonly Action<string, string>? _onRename;
     private Image? _thumbnail;
+    private readonly CancellationTokenSource _thumbCts = new();
     private bool _isHovered;
     private bool _isOnline;
     private readonly ToolTip _statusToolTip = new() { InitialDelay = 150 };
@@ -558,7 +559,7 @@ internal sealed class DeviceThumbnailCard : Panel
         Cursor = Cursors.Hand;
         DoubleBuffered = true;
 
-        LoadThumbnail();
+        StartLoadThumbnailAsync();
 
         MouseEnter += (_, _) => { _isHovered = true; Invalidate(); };
         MouseLeave += (_, _) => { _isHovered = false; Invalidate(); };
@@ -632,7 +633,7 @@ internal sealed class DeviceThumbnailCard : Panel
         return menu;
     }
 
-    private void LoadThumbnail()
+    private void StartLoadThumbnailAsync()
     {
         string? path = _entry.ThumbnailPath;
         if (string.IsNullOrEmpty(path) || !File.Exists(path))
@@ -645,16 +646,64 @@ internal sealed class DeviceThumbnailCard : Panel
             }
         }
 
-        if (!string.IsNullOrEmpty(path) && File.Exists(path))
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+
+        string targetPath = path;
+        var ct = _thumbCts.Token;
+        _ = Task.Run(() =>
         {
+            if (ct.IsCancellationRequested) return;
+            Bitmap? prescaled = null;
             try
             {
-                var bytes = File.ReadAllBytes(path);
+                var bytes = File.ReadAllBytes(targetPath);
+                if (ct.IsCancellationRequested) return;
                 using var ms = new MemoryStream(bytes);
-                _thumbnail = Image.FromStream(ms);
+                using var srcImg = Image.FromStream(ms);
+                prescaled = new Bitmap(216, 122, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                using (var g = Graphics.FromImage(prescaled))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.DrawImage(srcImg, 0, 0, 216, 122);
+                }
+
+                if (ct.IsCancellationRequested || IsDisposed)
+                {
+                    prescaled.Dispose();
+                    return;
+                }
+
+                void ApplyOnUi()
+                {
+                    if (ct.IsCancellationRequested || IsDisposed)
+                    {
+                        prescaled.Dispose();
+                        return;
+                    }
+                    var old = _thumbnail;
+                    _thumbnail = prescaled;
+                    prescaled = null;
+                    old?.Dispose();
+                    Invalidate(new Rectangle(0, 0, Width, 122));
+                }
+
+                if (IsHandleCreated)
+                {
+                    BeginInvoke(ApplyOnUi);
+                }
+                else
+                {
+                    // 無 HWND 測試情節直接釋放（若尚未建立控制項控制代碼則避免跨執行緒競爭）
+                    prescaled.Dispose();
+                    prescaled = null;
+                }
             }
-            catch { }
-        }
+            catch
+            {
+                prescaled?.Dispose();
+            }
+        }, ct);
     }
 
     /// <summary>
@@ -758,8 +807,16 @@ internal sealed class DeviceThumbnailCard : Panel
         // 依據需求 4：設備代表圖片改採用設備的桌面，直接取用被控端的單純桌布，而不是自己繪製
         if (_thumbnail != null)
         {
-            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            if (_thumbnail.Width == thumbBounds.Width && _thumbnail.Height == thumbBounds.Height)
+            {
+                g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+            }
+            else
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            }
             g.DrawImage(_thumbnail, thumbBounds);
         }
         else
@@ -827,6 +884,8 @@ internal sealed class DeviceThumbnailCard : Panel
     {
         if (disposing)
         {
+            try { _thumbCts.Cancel(); } catch { }
+            try { _thumbCts.Dispose(); } catch { }
             _thumbnail?.Dispose();
             _thumbnail = null;
             _statusToolTip.Dispose();

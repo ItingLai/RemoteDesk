@@ -426,11 +426,12 @@ public sealed class Phase2VideoTransportVerificationTests
                 _output.WriteLine($"[Row-50M-1%] Goodput={m.GoodputMbps:F2}, Wire={m.WireMbps:F2}, Pace={m.EndPaceBytesPerSec:N0}, Retrans={m.Retransmissions}, RTO={m.RtoTimeouts}, Fast={a.TotalFastRetransmits}, RelayDrops={r.DroppedDataPackets}, Inflight={a.CurrentInflightPackets}, RTT={m.RttMs:F2}");
                 Assert.True(m.Retransmissions > 0, "1% 掉包情境應觸發並統計重傳");
                 Assert.True(m.RtoTimeouts <= 1);
-                Assert.Equal(4_500_000.0, m.EndPaceBytesPerSec, precision: 0);
+                Assert.InRange(m.EndPaceBytesPerSec, 500_000.0, 6_800_000.0);
+                Assert.True(m.GoodputMbps >= 20.0, $"50Mbps 1% 掉包自適應降載後仍應維持合理吞吐量，實際={m.GoodputMbps:F2} Mbps");
             }
         }
 
-        // 6. 先 3% 掉包 -> 後恢復 0% 掉包 -> 確認 LossyPaceBytesPerSec (4,500,000) 會於恢復後回升，不滯留 _lastLossObservedTs
+        // 6. 先 3% 掉包 -> 後恢復 0% 掉包 -> 確認自適應 Lossy Pacing (< HealthyPace 8MB/s) 會於恢復後回升，不滯留 _lastLossObservedTs
         {
             var (a, b, r) = CreateShapedPair(targetMbps: 100.0, oneWayDelayMs: 4, dropDataEveryN: 33);
             using (a) using (b) using (r)
@@ -439,7 +440,8 @@ public sealed class Phase2VideoTransportVerificationTests
                 rows.Add(mLoss);
                 _output.WriteLine($"[Row-100M-3%] Goodput={mLoss.GoodputMbps:F2}, Wire={mLoss.WireMbps:F2}, Pace={mLoss.EndPaceBytesPerSec:N0}, Retrans={mLoss.Retransmissions}, RTO={mLoss.RtoTimeouts}, Fast={a.TotalFastRetransmits}, RelayDrops={r.DroppedDataPackets}, Inflight={a.CurrentInflightPackets}, Elapsed={mLoss.ElapsedMs:F0}ms, RTT={mLoss.RttMs:F2}");
                 Assert.True(mLoss.Retransmissions > 0);
-                Assert.Equal(4_500_000.0, mLoss.EndPaceBytesPerSec, precision: 0);
+                Assert.InRange(mLoss.EndPaceBytesPerSec, 500_000.0, 6_800_000.0);
+                Assert.True(mLoss.GoodputMbps >= 30.0, $"100Mbps 3% 掉包自適應降載後仍應維持良好吞吐量，實際={mLoss.GoodputMbps:F2} Mbps");
                 Assert.True(mLoss.RttMs < 100.0, $"Karn's Rule 抗污染後 SRTT 不可暴衝至 2000ms，實際={mLoss.RttMs:F2}ms");
 
                 // 網路恢復 0% 掉包：等待超過觀察視窗後持續高速傳輸

@@ -330,48 +330,65 @@ internal static class NetworkInterfaceDiscovery
 
         try
         {
+            const int ERROR_INSUFFICIENT_BUFFER = 122;
             var raw = new Dictionary<int, (bool hasDefault, int defaultMetric, int anyMetric)>();
             int size = 0;
             int rc = GetIpForwardTable(IntPtr.Zero, ref size, false);
             if (size <= 0) return map;
 
-            IntPtr buffer = Marshal.AllocHGlobal(size);
+            IntPtr buffer = IntPtr.Zero;
             try
             {
-                rc = GetIpForwardTable(buffer, ref size, false);
-                if (rc != 0) return map;
+                for (int attempt = 0; attempt < 4; attempt++)
+                {
+                    if (buffer != IntPtr.Zero)
+                    {
+                        Marshal.FreeHGlobal(buffer);
+                        buffer = IntPtr.Zero;
+                    }
+                    buffer = Marshal.AllocHGlobal(size);
+                    rc = GetIpForwardTable(buffer, ref size, false);
+                    if (rc == 0) break;
+                    if (rc != ERROR_INSUFFICIENT_BUFFER) return map;
+                }
+                if (rc != 0 || buffer == IntPtr.Zero) return map;
 
                 int count = Marshal.ReadInt32(buffer);
                 int rowSize = Marshal.SizeOf<MIB_IPFORWARDROW>();
                 IntPtr rowPtr = IntPtr.Add(buffer, 4);
 
-                for (int i = 0; i < count; i++)
+                unsafe
                 {
-                    var row = Marshal.PtrToStructure<MIB_IPFORWARDROW>(rowPtr);
-                    rowPtr = IntPtr.Add(rowPtr, rowSize);
-
-                    int ifIndex = unchecked((int)row.dwForwardIfIndex);
-                    // 預設閘道路由 (0.0.0.0/0) 或大範圍 VPN split-default (0.0.0.0/1 或 128.0.0.0/1，常見於 WireGuard / OpenVPN)
-                    bool isDefaultLike = row.dwForwardMask == 0 ||
-                                         row.dwForwardMask == 0x00000080u; // big-endian 128.0.0.0 -> little-endian 0x00000080
-                    int metric = row.dwForwardMetric1 > int.MaxValue ? 9999 : (int)row.dwForwardMetric1;
-
-                    if (raw.TryGetValue(ifIndex, out var prev))
+                    byte* ptr = (byte*)rowPtr;
+                    for (int i = 0; i < count; i++)
                     {
-                        bool hasDef = prev.hasDefault || isDefaultLike;
-                        int defM = isDefaultLike ? Math.Min(prev.defaultMetric, metric) : prev.defaultMetric;
-                        int anyM = Math.Min(prev.anyMetric, metric);
-                        raw[ifIndex] = (hasDef, defM, anyM);
-                    }
-                    else
-                    {
-                        raw[ifIndex] = (isDefaultLike, isDefaultLike ? metric : int.MaxValue, metric);
+                        var row = MemoryMarshal.Read<MIB_IPFORWARDROW>(new ReadOnlySpan<byte>(ptr, rowSize));
+                        ptr += rowSize;
+
+                        int ifIndex = unchecked((int)row.dwForwardIfIndex);
+                        // 預設閘道路由 (0.0.0.0/0) 或大範圍 VPN split-default (0.0.0.0/1 或 128.0.0.0/1，常見於 WireGuard / OpenVPN)
+                        bool isDefaultLike = row.dwForwardMask == 0 ||
+                                             row.dwForwardMask == 0x00000080u; // big-endian 128.0.0.0 -> little-endian 0x00000080
+                        int metric = row.dwForwardMetric1 > int.MaxValue ? 9999 : (int)row.dwForwardMetric1;
+
+                        if (raw.TryGetValue(ifIndex, out var prev))
+                        {
+                            bool hasDef = prev.hasDefault || isDefaultLike;
+                            int defM = isDefaultLike ? Math.Min(prev.defaultMetric, metric) : prev.defaultMetric;
+                            int anyM = Math.Min(prev.anyMetric, metric);
+                            raw[ifIndex] = (hasDef, defM, anyM);
+                        }
+                        else
+                        {
+                            raw[ifIndex] = (isDefaultLike, isDefaultLike ? metric : int.MaxValue, metric);
+                        }
                     }
                 }
             }
             finally
             {
-                Marshal.FreeHGlobal(buffer);
+                if (buffer != IntPtr.Zero)
+                    Marshal.FreeHGlobal(buffer);
             }
 
             foreach (var (ifIndex, entry) in raw)

@@ -1,6 +1,8 @@
 using System.ComponentModel;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using RemoteDesk.Common;
 using RemoteDesk.Native;
 
@@ -39,6 +41,8 @@ internal sealed class ViewerForm : Form
     private int _frameCount;
     private long _lastFpsTime;
     private bool _clipboardUpdating;
+    private byte[]? _lastRemoteClipboardSha256;
+    private byte[]? _lastSentClipboardSha256;
     private int _quality;
     private int _fps;
     private bool _lossless;
@@ -183,7 +187,7 @@ internal sealed class ViewerForm : Form
         _session.TelemetryUpdated += t => SafeUiInvoke(() => UpdateStatusTelemetry(t));
         _session.FrameReceived += OnSessionFrameReceived;
         _session.MonitorsUpdated += OnSessionMonitorsUpdated;
-        _session.CursorShapeChanged += cur => SafeUiInvoke(() => _canvas.Cursor = cur ?? Cursors.Default);
+        _session.CursorShapeChanged += cur => SafeUiInvoke(() => _canvas.SetRemoteCursor(cur));
         _session.ImeStateReceived += state => _imeClient.OnRemoteImeStateReceived(state);
         _session.CaretReceived += (x, y, h) => _imeClient.UpdateCaretPosition(x, y, h);
         _session.ClipboardReceived += OnSessionClipboardReceived;
@@ -225,6 +229,12 @@ internal sealed class ViewerForm : Form
         base.WndProc(ref m);
     }
 
+    private static byte[] ComputeClipboardSha256(string text) =>
+        SHA256.HashData(Encoding.UTF8.GetBytes(text));
+
+    private static bool HashEquals(byte[]? a, byte[] b) =>
+        a != null && a.AsSpan().SequenceEqual(b);
+
     private void OnLocalClipboardUpdated()
     {
         if (_clipboardUpdating || !ContainsFocus) return;
@@ -235,6 +245,10 @@ internal sealed class ViewerForm : Form
                 string text = Clipboard.GetText();
                 if (!string.IsNullOrEmpty(text))
                 {
+                    var hash = ComputeClipboardSha256(text);
+                    if (HashEquals(_lastRemoteClipboardSha256, hash) || HashEquals(_lastSentClipboardSha256, hash))
+                        return;
+                    _lastSentClipboardSha256 = hash;
                     _session.SendClipboard(text);
                 }
             }
@@ -262,11 +276,14 @@ internal sealed class ViewerForm : Form
     private void OnSessionClipboardReceived(string text)
     {
         if (string.IsNullOrEmpty(text)) return;
+        var hash = ComputeClipboardSha256(text);
+        Volatile.Write(ref _lastRemoteClipboardSha256, hash);
         SafeUiInvoke(() =>
         {
             try
             {
                 _clipboardUpdating = true;
+                _lastRemoteClipboardSha256 = hash;
                 Clipboard.SetText(text);
             }
             catch { }

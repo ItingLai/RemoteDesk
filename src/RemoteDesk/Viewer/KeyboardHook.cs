@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading.Channels;
 using RemoteDesk.Common;
 using RemoteDesk.Native;
 
@@ -7,8 +8,7 @@ namespace RemoteDesk.Viewer;
 
 /// <summary>
 /// 全域低階鍵盤攔截器 (WH_KEYBOARD_LL)：
-/// 當控制端視窗擁有焦點時，攔截 Windows 鍵、Alt+Tab 等系統組合鍵，
-/// 防止本機攔截，將其完整重定向至遠端電腦，達成 100% 原生鍵盤體驗。
+/// 以 Channel 非同步卸載網路發送，確保 HookCallback 於微秒內返回不觸發 Windows LowLevelHooksTimeout 逾時卸載。
 /// </summary>
 internal sealed class KeyboardHook : IDisposable
 {
@@ -18,6 +18,9 @@ internal sealed class KeyboardHook : IDisposable
     private readonly Action<ushort, ushort, KeyFlags> _onKeyEvent;
     private readonly Func<bool>? _isFullscreen;
     private readonly Action? _onExitFullscreen;
+    private readonly Channel<(ushort Vk, ushort Scan, KeyFlags Flags)> _channel;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly Task _consumerTask;
     private bool _disposed;
 
     public KeyboardHook(
@@ -25,12 +28,41 @@ internal sealed class KeyboardHook : IDisposable
         Action<ushort, ushort, KeyFlags> onKeyEvent,
         Func<bool>? isFullscreen = null,
         Action? onExitFullscreen = null)
+        : this(isViewerActive, onKeyEvent, isFullscreen, onExitFullscreen, installHook: true)
+    {
+    }
+
+    internal KeyboardHook(
+        Func<bool> isViewerActive,
+        Action<ushort, ushort, KeyFlags> onKeyEvent,
+        Func<bool>? isFullscreen,
+        Action? onExitFullscreen,
+        bool installHook)
     {
         _isViewerActive = isViewerActive;
         _onKeyEvent = onKeyEvent;
         _isFullscreen = isFullscreen;
         _onExitFullscreen = onExitFullscreen;
-        Install();
+        _channel = Channel.CreateBounded<(ushort, ushort, KeyFlags)>(new BoundedChannelOptions(256)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.DropOldest
+        });
+        _consumerTask = Task.Run(ConsumeLoopAsync);
+        if (installHook)
+        {
+            Install();
+        }
+    }
+
+    internal bool EnqueueKeyEventForTest(ushort vk, ushort scan, KeyFlags flags) =>
+        _channel.Writer.TryWrite((vk, scan, flags));
+
+    internal Task WaitConsumerDrainForTestAsync()
+    {
+        _channel.Writer.TryComplete();
+        return _consumerTask;
     }
 
     private void Install()
@@ -46,13 +78,34 @@ internal sealed class KeyboardHook : IDisposable
         }
     }
 
-    private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    private async Task ConsumeLoopAsync()
     {
-        if (nCode >= 0 && _isViewerActive())
+        try
         {
-            var kbd = Marshal.PtrToStructure<Win32.KBDLLHOOKSTRUCT>(lParam);
+            while (await _channel.Reader.WaitToReadAsync(_cts.Token).ConfigureAwait(false))
+            {
+                while (_channel.Reader.TryRead(out var item))
+                {
+                    try
+                    {
+                        _onKeyEvent(item.Vk, item.Scan, item.Flags);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warn($"[KeyboardHook] 非同步轉發按鍵失敗: {ex.Message}");
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
 
-            // 忽略本機由程式注入的事件，避免回饋迴圈
+    private unsafe IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0 && lParam != IntPtr.Zero && _isViewerActive())
+        {
+            var kbd = *(Win32.KBDLLHOOKSTRUCT*)lParam;
+
             if (kbd.dwExtraInfo == Protocol.InjectedMarker)
             {
                 return Win32.CallNextHookEx(_hHook, nCode, wParam, lParam);
@@ -69,29 +122,24 @@ internal sealed class KeyboardHook : IDisposable
             ushort vk = (ushort)kbd.vkCode;
             ushort scan = (ushort)kbd.scanCode;
 
-            // 全螢幕狀態下按下 ESC 退出全螢幕，不轉發給遠端主機
             if (vk == 0x1B && _isFullscreen?.Invoke() == true)
             {
                 if (!isUp)
                 {
                     _onExitFullscreen?.Invoke();
                 }
-                return (IntPtr)1; // 吞噬事件
+                return (IntPtr)1;
             }
 
-            // 特殊系統鍵判斷：Windows 鍵、Alt+Tab、Alt+Esc 等
             bool isWinKey = vk == 0x5B || vk == 0x5C;
-            bool isAltKey = vk == 0x12 || vk == 0xA4 || vk == 0xA5;
             bool isTabKey = vk == 0x09;
             bool isAltDown = (Win32.GetAsyncKeyState(0x12) & 0x8000) != 0;
 
-            // 轉發給遠端
-            _onKeyEvent(vk, scan, flags);
+            _channel.Writer.TryWrite((vk, scan, flags));
 
-            // 若為 Windows 鍵或 Alt+Tab，攔截本機回應 (不讓本機彈出開始功能表或本地切換視窗)
             if (isWinKey || (isAltDown && isTabKey))
             {
-                return (IntPtr)1; // 吞噬事件
+                return (IntPtr)1;
             }
         }
 
@@ -107,5 +155,9 @@ internal sealed class KeyboardHook : IDisposable
             Win32.UnhookWindowsHookEx(_hHook);
             _hHook = IntPtr.Zero;
         }
+        _channel.Writer.TryComplete();
+        try { _cts.Cancel(); } catch { }
+        try { _consumerTask.Wait(100); } catch { }
+        try { _cts.Dispose(); } catch { }
     }
 }

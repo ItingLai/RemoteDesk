@@ -66,6 +66,14 @@ internal static class P2PRetryCoordinator
             remoteDeviceId,
             () => utcNow() + signaling.EstimatedServerClockOffset);
 
+        byte[]? explicitAuthKey = options.IceAuthKey is { Length: > 0 }
+            ? options.IceAuthKey
+            : (options.ConnectivityOptions?.IceAuthKey is { Length: > 0 }
+                ? options.ConnectivityOptions.IceAuthKey
+                : IceCheckCodec.DeriveAuthKey(options.SessionToken, sessionId));
+        byte[]? autoAuthKey = explicitAuthKey == null ? signaling.TryGetSessionAuthKey(sessionId) : null;
+        string? advertisedIceAuth = (explicitAuthKey != null || autoAuthKey != null) ? "hmac-sha256" : null;
+
         var roundReports = new List<P2PRetryRoundReport>();
         CandidateGatheringResult? currentGathering = null;
         List<IceCandidate> currentValidLocals = new();
@@ -249,7 +257,7 @@ internal static class P2PRetryCoordinator
                 {
                     var pubOutcome = await PublishRoundCandidatesAsync(
                         signaling, sessionId, selfDeviceId, remoteDeviceId, attemptId,
-                        round, lastFailureReason, currentValidLocals, token).ConfigureAwait(false);
+                        round, lastFailureReason, currentValidLocals, token, advertisedIceAuth).ConfigureAwait(false);
 
                     if (pubOutcome.WorstStatus == SignalingCallStatus.SessionExpired)
                     {
@@ -257,7 +265,7 @@ internal static class P2PRetryCoordinator
                         lastFailureDetail = pubOutcome.Detail;
                         RecordRoundAndLog(
                             roundReports, attemptId, sessionId, round, roundState, roundAction,
-                            roundStartUtc, utcNow(), roundSw.Elapsed, currentValidLocals.Count, inbox.RemoteCandidates.Count, 0,
+                            roundStartUtc, utcNow(), roundSw.Elapsed, currentValidLocals.Count, inbox.GetRemoteCandidatesSnapshot().Count, 0,
                             false, lastFailureReason, lastFailureDetail,
                             lastStunSummary ?? EmptyStunSummary(), Array.Empty<CandidatePair>(), appliedBackoffMs);
                         break;
@@ -272,7 +280,7 @@ internal static class P2PRetryCoordinator
                     int exchangeBudgetMs = Math.Min(600, GetRoundExchangeBudgetMs(round, maxRounds, options, totalBudgetMs - (int)totalSw.ElapsedMilliseconds));
                     exchangeOutcome = await WaitForRoundRemoteCandidatesAsync(
                         signaling, inbox, round, exchangeBudgetMs, options.ExchangePollIntervalMs,
-                        new SignalingExchangeOutcome(true, SignalingCallStatus.Ok, 0, inbox.RemoteCandidates.Count, inbox.RemoteDone),
+                        new SignalingExchangeOutcome(true, SignalingCallStatus.Ok, 0, inbox.GetRemoteCandidatesSnapshot().Count, inbox.RemoteDone),
                         token).ConfigureAwait(false);
                 }
 
@@ -322,6 +330,7 @@ internal static class P2PRetryCoordinator
                     break;
                 }
 
+                byte[]? effectiveAuthKey = explicitAuthKey ?? (inbox.PeerSupportsIceAuth ? autoAuthKey : null);
                 using var roundCheckCts = CancellationTokenSource.CreateLinkedTokenSource(token);
                 var roundConnOpts = BuildConnectivityOptionsForRound(
                     round,
@@ -330,6 +339,7 @@ internal static class P2PRetryCoordinator
                     remainingForCheckMs,
                     inbox,
                     signaling,
+                    effectiveAuthKey,
                     onSessionExpired: () =>
                     {
                         sessionExpiredDuringIncrementalPoll = true;
@@ -389,7 +399,8 @@ internal static class P2PRetryCoordinator
                             SelectedRemoteCandidateId = selected.RemoteCandidateId,
                             SelectedPairId = selected.PairId,
                             IsControlling = ctrlRole,
-                            TieBreaker = finalTieBreaker
+                            TieBreaker = finalTieBreaker,
+                            IceAuthKey = effectiveAuthKey
                         };
 
                         var stream = new ReliableUdpStream(wonSocket, selected.RemoteEndPoint, ownsSocket: true, postPunchContext);
@@ -421,7 +432,8 @@ internal static class P2PRetryCoordinator
                             effectiveRemotes,
                             checkResult,
                             inbox,
-                            options);
+                            options,
+                            effectiveAuthKey);
 
                         return new P2PConnectionResult
                         {
@@ -642,7 +654,8 @@ internal static class P2PRetryCoordinator
         int round,
         P2PFailureReason retryReason,
         IReadOnlyList<IceCandidate> localCandidates,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? iceAuth = null)
     {
         int transportErrors = 0;
         SignalingCallStatus worstStatus = SignalingCallStatus.Ok;
@@ -673,7 +686,8 @@ internal static class P2PRetryCoordinator
                         SenderDeviceId = selfDeviceId,
                         ReceiverDeviceId = remoteDeviceId,
                         RetryRound = round,
-                        RetryReason = reasonTag
+                        RetryReason = reasonTag,
+                        IceAuth = iceAuth
                     };
                     string json = sig.ToJson();
                     string deterministicMsgId = $"{attemptId}-r{round}-c-{cand.CandidateId}";
@@ -728,7 +742,8 @@ internal static class P2PRetryCoordinator
             SenderDeviceId = selfDeviceId,
             ReceiverDeviceId = remoteDeviceId,
             RetryRound = round,
-            RetryReason = reasonTag
+            RetryReason = reasonTag,
+            IceAuth = iceAuth
         };
         string doneMsgId = $"{attemptId}-r{round}-done";
         var doneRes = await signaling.PostSignalAsync(sessionId, remoteDeviceId, doneSig.ToJson(), "candidates-done", ct, doneMsgId).ConfigureAwait(false);
@@ -774,7 +789,7 @@ internal static class P2PRetryCoordinator
         int pollStep = Math.Clamp(pollIntervalMs, 20, 200);
 
         // 若進入第 2/3 輪且先前已取得對端較舊輪次候選，保留合理同步視窗等待對端本輪新候選，避免太早以舊埠空耗本輪時間
-        bool hasPriorRemotes = allowEarlyPriorFallback && round > 1 && inbox.RemoteCandidates.Count > 0;
+        bool hasPriorRemotes = allowEarlyPriorFallback && round > 1 && inbox.GetRemoteCandidatesSnapshot().Count > 0;
         int syncGraceWhenPriorExistsMs = Math.Min(exchangeTimeoutMs, Math.Max(420, (int)(exchangeTimeoutMs * 0.55)));
 
         while (sw.ElapsedMilliseconds < exchangeTimeoutMs && !ct.IsCancellationRequested)
@@ -784,7 +799,7 @@ internal static class P2PRetryCoordinator
                 var pollRes = await inbox.PollOnceAndAckDetailedAsync(signaling, ct).ConfigureAwait(false);
                 if (pollRes.Status == SignalingCallStatus.SessionExpired)
                 {
-                    return new SignalingExchangeOutcome(false, SignalingCallStatus.SessionExpired, transportErrors, inbox.RemoteCandidates.Count, inbox.IsRoundDone(round), pollRes.ErrorDetail);
+                    return new SignalingExchangeOutcome(false, SignalingCallStatus.SessionExpired, transportErrors, inbox.GetRemoteCandidatesSnapshot().Count, inbox.IsRoundDone(round), pollRes.ErrorDetail);
                 }
 
                 if (pollRes.Status == SignalingCallStatus.TimedOutOrTransportError)
@@ -799,7 +814,7 @@ internal static class P2PRetryCoordinator
                 var ackRes = await inbox.FlushPendingAcksDetailedAsync(signaling, ct).ConfigureAwait(false);
                 if (ackRes.Status == SignalingCallStatus.SessionExpired)
                 {
-                    return new SignalingExchangeOutcome(false, SignalingCallStatus.SessionExpired, transportErrors, inbox.RemoteCandidates.Count, inbox.IsRoundDone(round), ackRes.ErrorDetail);
+                    return new SignalingExchangeOutcome(false, SignalingCallStatus.SessionExpired, transportErrors, inbox.GetRemoteCandidatesSnapshot().Count, inbox.IsRoundDone(round), ackRes.ErrorDetail);
                 }
                 if (!ackRes.Succeeded)
                 {
@@ -837,6 +852,7 @@ internal static class P2PRetryCoordinator
         int remainingBudgetMs,
         SignalingSessionInbox inbox,
         IP2PSignalingTransport signaling,
+        byte[]? effectiveAuthKey,
         Action onSessionExpired)
     {
         var baseConn = retryOptions.ConnectivityOptions;
@@ -897,7 +913,8 @@ internal static class P2PRetryCoordinator
                     return Array.Empty<IceCandidate>();
                 }
                 return inbox.GetEffectiveRemoteCandidates(round, allowFallbackToOlderRounds: true);
-            }
+            },
+            IceAuthKey = effectiveAuthKey
         };
 
         static int remainingMsForRound2(P2PRetryOptions opts, int rem) =>
@@ -993,7 +1010,8 @@ internal static class P2PRetryCoordinator
         IReadOnlyList<IceCandidate> remoteCandidates,
         ConnectivityCheckResult checkResult,
         SignalingSessionInbox inbox,
-        P2PRetryOptions options)
+        P2PRetryOptions options,
+        byte[]? effectiveAuthKey)
     {
         if (!options.RetainStandbyBindingsForMonitoring)
             return null;
@@ -1027,7 +1045,8 @@ internal static class P2PRetryCoordinator
             StunServers = options.GatheringOptions?.StunServers ?? options.PrimaryStunServers,
             SupplementalStunServers = options.SupplementalStunServers,
             BaseGatheringOptions = options.GatheringOptions,
-            BaseConnectivityOptions = options.ConnectivityOptions
+            BaseConnectivityOptions = options.ConnectivityOptions,
+            IceAuthKey = effectiveAuthKey
         };
 
         ctx.KnownLocalCandidates.AddRange(localCandidates);

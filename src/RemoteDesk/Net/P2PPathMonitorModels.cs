@@ -94,6 +94,7 @@ internal sealed class P2PPathMonitorOptions
     public bool AutoReconnectOnPathFailure { get; set; } = true;
     public int MaxRecoveryAttempts { get; set; } = 3;
     public int RecoveryCooldownMs { get; set; } = 1000;
+    public int RecoveryCallbackTimeoutMs { get; set; } = 150;
     public int Step1RecheckTimeoutMs { get; set; } = 650;
     public int Step2AlternatePairTimeoutMs { get; set; } = 1200;
     public int Step3ExchangeTimeoutMs { get; set; } = 2500;
@@ -128,6 +129,7 @@ internal sealed class P2PPathMonitorOptions
 /// </summary>
 internal sealed class P2PPathSessionContext : IDisposable
 {
+    private readonly object _sync = new();
     private bool _disposed;
 
     public required string SessionId { get; init; }
@@ -151,40 +153,100 @@ internal sealed class P2PPathSessionContext : IDisposable
     public IReadOnlyList<string> SupplementalStunServers { get; init; } = Array.Empty<string>();
     public IceGatheringOptions? BaseGatheringOptions { get; init; }
     public IceConnectivityOptions? BaseConnectivityOptions { get; init; }
+    public byte[]? IceAuthKey { get; init; }
 
     public int NextRecoveryEpoch { get; set; } = 1;
+    internal object SyncRoot => _sync;
+
+    public List<GatheredSocketBinding> GetStandbyBindingsSnapshot()
+    {
+        lock (_sync)
+        {
+            return StandbyBindings.ToList();
+        }
+    }
+
+    public List<IceCandidate> GetKnownRemoteCandidatesSnapshot()
+    {
+        lock (_sync)
+        {
+            return KnownRemoteCandidates.ToList();
+        }
+    }
+
+    public List<IceCandidate> GetKnownLocalCandidatesSnapshot()
+    {
+        lock (_sync)
+        {
+            return KnownLocalCandidates.ToList();
+        }
+    }
+
+    public void ReplaceKnownState(
+        IEnumerable<IceCandidate> locals,
+        IEnumerable<IceCandidate> remotes,
+        IEnumerable<CandidatePair> pairs)
+    {
+        lock (_sync)
+        {
+            KnownLocalCandidates.Clear();
+            KnownLocalCandidates.AddRange(locals);
+            KnownRemoteCandidates.Clear();
+            KnownRemoteCandidates.AddRange(remotes);
+            KnownPairs.Clear();
+            KnownPairs.AddRange(pairs);
+        }
+    }
 
     public void ReplaceStandbyBindings(IEnumerable<GatheredSocketBinding> newStandbys)
     {
-        foreach (var old in StandbyBindings)
+        var nextList = newStandbys as IList<GatheredSocketBinding> ?? newStandbys.ToList();
+        List<GatheredSocketBinding> toDispose;
+        lock (_sync)
         {
-            if (newStandbys.Any(n => ReferenceEquals(n, old))) continue;
+            toDispose = new List<GatheredSocketBinding>(StandbyBindings.Count);
+            foreach (var old in StandbyBindings)
+            {
+                if (!nextList.Any(n => ReferenceEquals(n, old)))
+                    toDispose.Add(old);
+            }
+            StandbyBindings.Clear();
+            StandbyBindings.AddRange(nextList);
+        }
+        foreach (var old in toDispose)
+        {
             try { old.Dispose(); } catch { }
         }
-        StandbyBindings.Clear();
-        StandbyBindings.AddRange(newStandbys);
     }
 
     public GatheredSocketBinding? DetachStandbyBindingBySocketId(string? socketId)
     {
         if (string.IsNullOrWhiteSpace(socketId)) return null;
-        var found = StandbyBindings.FirstOrDefault(b => string.Equals(b.SocketId, socketId, StringComparison.OrdinalIgnoreCase));
-        if (found != null)
+        lock (_sync)
         {
-            StandbyBindings.Remove(found);
+            var found = StandbyBindings.FirstOrDefault(b => string.Equals(b.SocketId, socketId, StringComparison.OrdinalIgnoreCase));
+            if (found != null)
+            {
+                StandbyBindings.Remove(found);
+            }
+            return found;
         }
-        return found;
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        foreach (var b in StandbyBindings)
+        List<GatheredSocketBinding> toDispose;
+        lock (_sync)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            toDispose = StandbyBindings.ToList();
+            StandbyBindings.Clear();
+        }
+        foreach (var b in toDispose)
         {
             try { b.Dispose(); } catch { }
         }
-        StandbyBindings.Clear();
     }
 }
 

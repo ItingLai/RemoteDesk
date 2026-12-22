@@ -348,6 +348,7 @@ internal sealed class IceConnectivityChecker
     private long _controlledFirstSelectTick;
     private long _controlledLastSwitchTick;
     private volatile bool _peerStreamStarted;
+    private volatile bool _registeredRemoteExchangeComplete;
 
     private int _totalCheckAttempts;
     private int _invalidSessionPacketsRejected;
@@ -436,6 +437,7 @@ internal sealed class IceConnectivityChecker
         }
 
         RegisterPairs(plan.PriorityOrderedPairs);
+        _registeredRemoteExchangeComplete = _options.IsRemoteExchangeCompleteProvider?.Invoke() ?? true;
 
         Log.Info($"[ICE/Pair] Attempt={_connectionAttemptId}, Session={_sessionId}, Role={_currentRole}, PairsBuilt={plan.PriorityOrderedPairs.Count}");
 
@@ -536,7 +538,20 @@ internal sealed class IceConnectivityChecker
             {
                 string key = $"{p.SocketId}|{p.RemoteEndPoint}";
                 if (!_registeredPairKeys.Add(key))
+                {
+                    var existingPrflx = _allPairs.FirstOrDefault(e =>
+                        string.Equals(e.SocketId, p.SocketId, StringComparison.OrdinalIgnoreCase) &&
+                        e.RemoteEndPoint.Equals(p.RemoteEndPoint) &&
+                        e.RemoteCandidateId.Contains("#prflx-", StringComparison.Ordinal) &&
+                        !ReferenceEquals(e, _selectedPair));
+                    if (existingPrflx != null)
+                    {
+                        existingPrflx.RemoteCandidate = p.RemoteCandidate;
+                        existingPrflx.RemoteCandidateId = p.RemoteCandidateId;
+                        existingPrflx.PairId = p.PairId;
+                    }
                     continue;
+                }
 
                 _allPairs.Add(p);
                 added.Add(p);
@@ -601,7 +616,7 @@ internal sealed class IceConnectivityChecker
                 var span = recvBuf.AsSpan(0, res.ReceivedBytes);
                 var fromEp = (IPEndPoint)res.RemoteEndPoint;
 
-                if (!IceCheckCodec.TryParse(span, out var msg))
+                if (!IceCheckCodec.TryParse(span, _options.IceAuthKey, out var msg))
                 {
                     Interlocked.Increment(ref _invalidPacketsRejected);
                     continue;
@@ -677,7 +692,7 @@ internal sealed class IceConnectivityChecker
         CandidatePair? matchedPair;
         bool shouldTrigger = false;
 
-        bool remoteExchangeDone = _options.IsRemoteExchangeCompleteProvider?.Invoke() ?? true;
+        bool remoteExchangeDone = _registeredRemoteExchangeComplete;
 
         lock (_stateLock)
         {
@@ -746,7 +761,8 @@ internal sealed class IceConnectivityChecker
             receiverDeviceId: _remoteDeviceId,
             localCandidateId: matchedPair?.LocalCandidateId ?? msg.RemoteCandidateId,
             remoteCandidateId: matchedPair?.RemoteCandidateId ?? msg.LocalCandidateId,
-            pairId: matchedPair?.PairId ?? msg.PairId);
+            pairId: matchedPair?.PairId ?? msg.PairId,
+            authKey: _options.IceAuthKey);
 
         try
         {
@@ -992,7 +1008,8 @@ internal sealed class IceConnectivityChecker
                 receiverDeviceId: _remoteDeviceId,
                 localCandidateId: matchedPair?.LocalCandidateId ?? msg.RemoteCandidateId,
                 remoteCandidateId: matchedPair?.RemoteCandidateId ?? msg.LocalCandidateId,
-                pairId: matchedPair?.PairId ?? msg.PairId);
+                pairId: matchedPair?.PairId ?? msg.PairId,
+                authKey: _options.IceAuthKey);
             try { await binding.Socket.SendToAsync(rejectPkt, SocketFlags.None, fromEp, ct).ConfigureAwait(false); } catch { }
             return;
         }
@@ -1190,6 +1207,14 @@ internal sealed class IceConnectivityChecker
                         Log.Info($"[ICE/Pair] Attempt={_connectionAttemptId}, Session={_sessionId} 動態加入 {addedPairs.Count} 組新遠端 Candidate Pair 進入檢查");
                     }
                 }
+
+                _registeredRemoteExchangeComplete = _options.IsRemoteExchangeCompleteProvider?.Invoke() ?? true;
+            }
+            else if (inFlightIncrementalPollTask == null &&
+                     !_registeredRemoteExchangeComplete &&
+                     _options.IncrementalRemoteCandidatePollProvider == null)
+            {
+                _registeredRemoteExchangeComplete = _options.IsRemoteExchangeCompleteProvider?.Invoke() ?? true;
             }
 
             if (!isFallbackPass &&
@@ -1370,7 +1395,7 @@ internal sealed class IceConnectivityChecker
                 hasRemoteNomPending = _pendingRemoteNomination != null;
             }
             bool hasNominationInFlight = GetCurrentRole() == IceRole.Controlling && _activeNominationPair != null;
-            bool isRemoteExchangeDone = isFallbackPass || (_options.IsRemoteExchangeCompleteProvider?.Invoke() ?? true);
+            bool isRemoteExchangeDone = isFallbackPass || (inFlightIncrementalPollTask == null && _registeredRemoteExchangeComplete);
             bool pacWaitSatisfied = isFallbackPass || sw.ElapsedMilliseconds >= Math.Max(0, _options.PacMinimumCheckWaitMs);
 
             if (allFinishedOrMaxed && _selectedPair == null && !hasAnySucceededPair && !hasNominationInFlight && !hasRemoteNomPending && isRemoteExchangeDone && pacWaitSatisfied)
@@ -1462,7 +1487,8 @@ internal sealed class IceConnectivityChecker
             receiverDeviceId: _remoteDeviceId,
             localCandidateId: pair.LocalCandidateId,
             remoteCandidateId: pair.RemoteCandidateId,
-            pairId: pair.PairId);
+            pairId: pair.PairId,
+            authKey: _options.IceAuthKey);
 
         try
         {
@@ -1521,7 +1547,8 @@ internal sealed class IceConnectivityChecker
             receiverDeviceId: _remoteDeviceId,
             localCandidateId: pair.LocalCandidateId,
             remoteCandidateId: pair.RemoteCandidateId,
-            pairId: pair.PairId);
+            pairId: pair.PairId,
+            authKey: _options.IceAuthKey);
 
         try
         {
@@ -1551,7 +1578,8 @@ internal sealed class IceConnectivityChecker
             receiverDeviceId: _remoteDeviceId,
             localCandidateId: pair.LocalCandidateId,
             remoteCandidateId: pair.RemoteCandidateId,
-            pairId: pair.PairId);
+            pairId: pair.PairId,
+            authKey: _options.IceAuthKey);
 
         for (int i = 0; i < 3; i++)
         {

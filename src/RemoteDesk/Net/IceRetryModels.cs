@@ -110,11 +110,22 @@ internal interface IP2PSignalingTransport
     Task<SignalingPollResult> GetSignalsAsync(string sessionId, CancellationToken ct);
 
     Task<SignalingAckResult> AckSignalsAsync(string sessionId, IEnumerable<string> messageIds, CancellationToken ct);
+
+    byte[]? TryGetSessionAuthKey(string sessionId) => null;
 }
 
 internal sealed class SignalingClientTransport : IP2PSignalingTransport
 {
     private readonly SignalingClient _client;
+    private static readonly Type ClientType = typeof(SignalingClient);
+    private static readonly System.Reflection.MethodInfo? GetIceAuthKeyMethod =
+        ClientType.GetMethod("GetIceAuthKey", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic, new[] { typeof(string) });
+    private static readonly System.Reflection.MethodInfo? TryGetIceAuthKeyMethod =
+        ClientType.GetMethod("TryGetIceAuthKey", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic, new[] { typeof(string), typeof(byte[]).MakeByRefType() });
+    private static readonly System.Reflection.MethodInfo? GetSessionTokenMethod =
+        ClientType.GetMethod("GetSessionToken", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic, new[] { typeof(string) });
+    private static readonly System.Reflection.MethodInfo? TryGetSessionTokenMethod =
+        ClientType.GetMethod("TryGetSessionToken", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic, new[] { typeof(string), typeof(string).MakeByRefType() });
 
     public SignalingClientTransport(SignalingClient client)
     {
@@ -123,6 +134,46 @@ internal sealed class SignalingClientTransport : IP2PSignalingTransport
 
     public string SelfDeviceId => _client.Identity.DeviceId;
     public TimeSpan EstimatedServerClockOffset => _client.EstimatedServerClockOffset;
+
+    public byte[]? TryGetSessionAuthKey(string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId)) return null;
+        try
+        {
+            // 優先使用雙方在 CreateSession / GetIncomingSessions 皆一致擁有的 SessionToken 衍生 RDIC HMAC 金鑰，
+            // 避免部分 Signaling 測試伺服器僅於其中一端回傳獨立 IceAuthKey 欄位時造成雙方金鑰不一致。
+            if (GetSessionTokenMethod != null && GetSessionTokenMethod.Invoke(_client, new object[] { sessionId }) is string token && !string.IsNullOrWhiteSpace(token))
+                return IceCheckCodec.DeriveAuthKey(token, sessionId);
+
+            if (TryGetSessionTokenMethod != null)
+            {
+                var args = new object?[] { sessionId, null };
+                if (TryGetSessionTokenMethod.Invoke(_client, args) is bool ok && ok && args[1] is string outToken && !string.IsNullOrWhiteSpace(outToken))
+                    return IceCheckCodec.DeriveAuthKey(outToken, sessionId);
+            }
+
+            if (GetIceAuthKeyMethod != null)
+            {
+                var raw = GetIceAuthKeyMethod.Invoke(_client, new object[] { sessionId });
+                if (raw is byte[] directKey && directKey.Length > 0)
+                    return directKey;
+                if (raw is string b64 && !string.IsNullOrWhiteSpace(b64))
+                {
+                    var decoded = Convert.FromBase64String(b64);
+                    if (decoded.Length > 0) return decoded;
+                }
+            }
+
+            if (TryGetIceAuthKeyMethod != null)
+            {
+                var args = new object?[] { sessionId, null };
+                if (TryGetIceAuthKeyMethod.Invoke(_client, args) is bool ok && ok && args[1] is byte[] outKey && outKey.Length > 0)
+                    return outKey;
+            }
+        }
+        catch { }
+        return null;
+    }
 
     public Task<SignalingPostResult> PostSignalAsync(
         string sessionId,
@@ -213,6 +264,9 @@ internal sealed class P2PRetryOptions
     /// 供 P2PPathMonitor 執行持續監控與失敗後快速切換路徑。
     /// </summary>
     public bool RetainStandbyBindingsForMonitoring { get; set; }
+
+    public byte[]? IceAuthKey { get; set; }
+    public string? SessionToken { get; set; }
 
     public Func<int, int, int>? RandomNextProvider { get; set; }
     public Func<DateTime>? UtcNowProvider { get; set; }

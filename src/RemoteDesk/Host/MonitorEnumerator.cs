@@ -1,4 +1,6 @@
-using System.Text.RegularExpressions;
+using System.Diagnostics;
+using System.Drawing;
+using Microsoft.Win32;
 using RemoteDesk.Common;
 using RemoteDesk.Native;
 
@@ -6,6 +8,51 @@ namespace RemoteDesk.Host;
 
 internal static class MonitorEnumerator
 {
+    private static volatile int _layoutVersion = 1;
+    private static int _consumedLayoutVersion = 1;
+    private static readonly object VirtualScreenLock = new();
+    private static Rectangle _cachedVirtualScreen;
+    private static long _virtualScreenCachedTicks;
+    private static int _virtualScreenLayoutVersion;
+
+    static MonitorEnumerator()
+    {
+        try
+        {
+            SystemEvents.DisplaySettingsChanged += (_, _) => OnDisplaySettingsChanged();
+        }
+        catch
+        {
+            // Headless / non-interactive service sessions may not allow SystemEvents subscription
+        }
+    }
+
+    internal static void OnDisplaySettingsChanged()
+    {
+        Interlocked.Increment(ref _layoutVersion);
+        lock (VirtualScreenLock)
+        {
+            _virtualScreenCachedTicks = 0;
+        }
+    }
+
+    public static int LayoutVersion => _layoutVersion;
+
+    public static bool ConsumeDisplayChanged()
+    {
+        int current = _layoutVersion;
+        int prev = Interlocked.Exchange(ref _consumedLayoutVersion, current);
+        return prev != current;
+    }
+
+    public static bool ConsumeDisplayChanged(ref int lastSeenVersion)
+    {
+        int current = _layoutVersion;
+        if (lastSeenVersion == current) return false;
+        lastSeenVersion = current;
+        return true;
+    }
+
     /// <summary>列舉目前所有螢幕（實體像素座標，程序需為 Per-Monitor DPI Aware）。依位置由左至右排序。</summary>
     public static List<MonitorInfo> GetMonitors()
     {
@@ -44,9 +91,31 @@ internal static class MonitorEnumerator
         return deviceName;
     }
 
-    public static System.Drawing.Rectangle VirtualScreen => new(
-        Win32.GetSystemMetrics(Win32.SM_XVIRTUALSCREEN), Win32.GetSystemMetrics(Win32.SM_YVIRTUALSCREEN),
-        Win32.GetSystemMetrics(Win32.SM_CXVIRTUALSCREEN), Win32.GetSystemMetrics(Win32.SM_CYVIRTUALSCREEN));
+    public static Rectangle VirtualScreen
+    {
+        get
+        {
+            long now = Stopwatch.GetTimestamp();
+            int ver = _layoutVersion;
+            lock (VirtualScreenLock)
+            {
+                if (_virtualScreenCachedTicks != 0 &&
+                    _virtualScreenLayoutVersion == ver &&
+                    Stopwatch.GetElapsedTime(_virtualScreenCachedTicks, now).TotalMilliseconds < 1000.0)
+                {
+                    return _cachedVirtualScreen;
+                }
+
+                var fresh = new Rectangle(
+                    Win32.GetSystemMetrics(Win32.SM_XVIRTUALSCREEN), Win32.GetSystemMetrics(Win32.SM_YVIRTUALSCREEN),
+                    Win32.GetSystemMetrics(Win32.SM_CXVIRTUALSCREEN), Win32.GetSystemMetrics(Win32.SM_CYVIRTUALSCREEN));
+                _cachedVirtualScreen = fresh;
+                _virtualScreenCachedTicks = now;
+                _virtualScreenLayoutVersion = ver;
+                return fresh;
+            }
+        }
+    }
 
     public static bool SameLayout(IReadOnlyList<MonitorInfo> a, IReadOnlyList<MonitorInfo> b) =>
         a.Count == b.Count && a.Zip(b).All(p => p.First == p.Second);

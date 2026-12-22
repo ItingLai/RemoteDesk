@@ -242,6 +242,25 @@ internal static class AppConfig
     public static string SharedDirectory =>
         _dataOverride ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "RemoteDesk");
 
+    /// <summary>裝置 ECDSA 金鑰身分統一目錄（主機與控制端共用同一身分，若共用目錄不可寫入則退回使用者目錄）。</summary>
+    public static string IdentityDirectory => ResolveIdentityDirectory();
+
+    public static string ResolveIdentityDirectory()
+    {
+        try
+        {
+            EnsureSharedDirectory();
+            string probePath = Path.Combine(SharedDirectory, $".write_probe_{Environment.ProcessId}_{Guid.NewGuid():N}");
+            using (File.Create(probePath, 1, FileOptions.DeleteOnClose)) { }
+            return SharedDirectory;
+        }
+        catch
+        {
+            Directory.CreateDirectory(DataDirectory);
+            return DataDirectory;
+        }
+    }
+
     /// <summary>測試或可攜模式時指定資料夾。</summary>
     public static void OverrideDataDirectory(string dir)
     {

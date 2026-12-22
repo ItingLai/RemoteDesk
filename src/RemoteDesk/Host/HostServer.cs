@@ -25,7 +25,9 @@ internal sealed class HostServer : IDisposable
     private Task? _acceptTask;
     private HostSession? _activeSession;
     private readonly object _sessionLock = new();
-    private bool _disposed;
+    private readonly object _wanLock = new();
+    private long _wanEpoch;
+    private volatile bool _disposed;
     private SignalingClient? _signalingClient;
     private CancellationTokenSource? _wanCts;
     private Task? _wanListenerTask;
@@ -45,7 +47,7 @@ internal sealed class HostServer : IDisposable
         }
         else
         {
-            _identity = DeviceIdentity.LoadOrCreate(AppConfig.SharedDirectory, _config.DeviceId, _config.DeviceName);
+            _identity = DeviceIdentity.LoadOrCreate(AppConfig.IdentityDirectory, _config.DeviceId, _config.DeviceName);
             _ownsIdentity = true;
         }
     }
@@ -54,10 +56,65 @@ internal sealed class HostServer : IDisposable
     public DeviceIdentity Identity => _identity;
 
     public bool IsRunning => _listener != null;
+    public int BoundPort => (_listener?.LocalEndpoint as IPEndPoint)?.Port ?? 0;
     public HostSession? ActiveSession { get { lock (_sessionLock) return _activeSession; } }
     public P2PPathMetrics? CurrentPathMetrics => Volatile.Read(ref _activePathMonitor)?.GetMetrics();
     internal P2PPathMonitor? ActivePathMonitorForTest => Volatile.Read(ref _activePathMonitor);
     internal void ConfigurePathMonitorForTest(P2PPathMonitorOptions options) => _pathMonitorOptionsForTest = options;
+
+    /// <summary>
+    /// R4 區網直連邊界檢查：僅允許迴路 (127.0.0.0/8, ::1)、Link-Local (169.254.0.0/16, fe80::/10)
+    /// 與同子網段之 RFC1918 私網位址（排除 Any/None/Broadcast/Multicast 與公網 IP）。
+    /// </summary>
+    internal static bool IsPermittedLanDirectAddress(IPAddress? address)
+    {
+        if (address == null) return false;
+        if (address.IsIPv4MappedToIPv6)
+        {
+            address = address.MapToIPv4();
+        }
+
+        if (address.Equals(IPAddress.Any) ||
+            address.Equals(IPAddress.IPv6Any) ||
+            address.Equals(IPAddress.None) ||
+            address.Equals(IPAddress.Broadcast) ||
+            address.IsIPv6Multicast)
+        {
+            return false;
+        }
+
+        if (IPAddress.IsLoopback(address))
+        {
+            return true;
+        }
+
+        if (address.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            return address.IsIPv6LinkLocal;
+        }
+
+        if (address.AddressFamily == AddressFamily.InterNetwork)
+        {
+            byte[] b = address.GetAddressBytes();
+            if (b.Length != 4) return false;
+
+            // 排除 IPv4 多播 (224.0.0.0/4) 與有限廣播 (255.255.255.255)
+            if (b[0] >= 224) return false;
+
+            // 169.254.0.0/16 (Link-Local)
+            if (b[0] == 169 && b[1] == 254) return true;
+
+            // RFC1918 私網位址必須位於本機同一子網段
+            bool isRfc1918 =
+                b[0] == 10 ||
+                (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+                (b[0] == 192 && b[1] == 168);
+
+            return isRfc1918 && NetworkHelper.IsInSameSubnet(address);
+        }
+
+        return false;
+    }
 
     public void Start()
     {
@@ -67,7 +124,8 @@ internal sealed class HostServer : IDisposable
             _listener = new TcpListener(IPAddress.Any, _config.TcpPort);
             _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
             _listener.Start(10);
-            Log.Info($"主機伺服器啟動於 TCP 連接埠 {_config.TcpPort}");
+            int actualPort = BoundPort > 0 ? BoundPort : _config.TcpPort;
+            Log.Info($"主機伺服器啟動於 TCP 連接埠 {actualPort}");
 
             UpdateAdvert();
 
@@ -95,20 +153,21 @@ internal sealed class HostServer : IDisposable
         {
             Id = _config.DeviceId,
             Name = _config.DeviceName,
-            Port = _config.TcpPort,
+            Port = BoundPort > 0 ? BoundPort : _config.TcpPort,
             Busy = isBusy
         });
     }
 
     private async Task AcceptLoopAsync()
     {
-        while (!_cts.IsCancellationRequested && _listener != null)
+        var ct = _cts.Token;
+        while (!ct.IsCancellationRequested && _listener != null)
         {
             try
             {
-                var socket = await _listener.AcceptSocketAsync(_cts.Token).ConfigureAwait(false);
+                var socket = await _listener.AcceptSocketAsync(ct).ConfigureAwait(false);
                 SecureChannel.TuneSocket(socket);
-                _ = Task.Run(() => HandleClientAsync(socket, _cts.Token));
+                _ = Task.Run(() => HandleClientAsync(socket, ct));
             }
             catch (OperationCanceledException) { break; }
             catch (ObjectDisposedException) { break; }
@@ -121,97 +180,165 @@ internal sealed class HostServer : IDisposable
 
     public void SetSignalingClient(SignalingClient? client)
     {
-        if (ReferenceEquals(_signalingClient, client)) return;
-        _wanCts?.Cancel();
-        _signalingClient = client;
-        if (client != null && !_disposed)
+        CancellationTokenSource? prevCts = null;
+        lock (_wanLock)
         {
-            _wanCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
-            _wanListenerTask = Task.Run(() => WanSessionListenerLoopAsync(client, _wanCts.Token));
+            if (ReferenceEquals(_signalingClient, client)) return;
+            _wanEpoch++;
+            prevCts = _wanCts;
+            _wanCts = null;
+            _signalingClient = client;
+
+            if (client != null && !_disposed && !_cts.IsCancellationRequested)
+            {
+                var loopCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                _wanCts = loopCts;
+                long epoch = _wanEpoch;
+                _wanListenerTask = Task.Run(() => WanSessionListenerLoopAsync(client, loopCts, epoch));
+            }
         }
+
+        try { prevCts?.Cancel(); } catch { }
     }
 
-    private async Task WanSessionListenerLoopAsync(SignalingClient client, CancellationToken ct)
+    private async Task WanSessionListenerLoopAsync(SignalingClient client, CancellationTokenSource loopCts, long epoch)
     {
+        CancellationToken ct;
+        try
+        {
+            ct = loopCts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
         var handledSessions = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         Log.Info("[HostServer] 啟動 WAN P2P 連線監聽服務...");
-
-        while (!ct.IsCancellationRequested && !_disposed)
+        try
         {
-            try
-            {
-                var now = DateTime.UtcNow;
-                foreach (var kv in handledSessions)
-                {
-                    if ((now - kv.Value).TotalMinutes >= 20)
-                    {
-                        handledSessions.TryRemove(kv.Key, out _);
-                    }
-                }
+            client.StartWebSocketLoop();
 
-                var incoming = await client.GetIncomingSessionsAsync(ct).ConfigureAwait(false);
-                foreach (var sess in incoming)
+            while (!ct.IsCancellationRequested && !_disposed && Volatile.Read(ref _wanEpoch) == epoch)
+            {
+                try
                 {
-                    if (handledSessions.TryAdd(sess.SessionId, now))
+                    var now = DateTime.UtcNow;
+                    foreach (var kv in handledSessions)
                     {
-                        Log.Info($"[HostServer] 收到 WAN 連線請求，來自裝置: {sess.SourceDeviceId} (Session: {sess.SessionId})");
-                        _ = Task.Run(async () =>
+                        if ((now - kv.Value).TotalMinutes >= 20)
                         {
-                            try
-                            {
-                                var retryOpts = UdpHolePuncher.BuildRetryOptionsFromTimeout(
-                                    timeoutMs: 22000,
-                                    gatheringOptions: new IceGatheringOptions
-                                    {
-                                        StunTimeoutMs = 1500,
-                                        DiscoveryOptions = new NetworkDiscoveryOptions { VpnPolicy = _config.VpnCandidatePolicy }
-                                    },
-                                    retainStandbyBindingsForMonitoring: true);
-                                var punchResult = await UdpHolePuncher.PunchHoleWithRetryAsync(
-                                    client,
-                                    sess.SessionId,
-                                    client.Identity.DeviceId,
-                                    sess.SourceDeviceId,
-                                    isInitiator: false,
-                                    retryOptions: retryOpts,
-                                    ct: ct).ConfigureAwait(false);
-                                var udpStream = punchResult.Stream;
+                            handledSessions.TryRemove(kv.Key, out _);
+                        }
+                    }
 
-                                if (udpStream != null)
-                                {
-                                    var remoteEpStr = udpStream.RemoteEndPoint?.ToString() ?? "P2P-UDP";
-                                    Log.Info($"[HostServer] WAN P2P 通道建立成功 (Attempt={punchResult.ConnectionAttemptId}, Session={sess.SessionId}, Rounds={punchResult.TotalRoundsAttempted}, SelectedProtocol=UDP, ConnectionEstablishmentTime={punchResult.Elapsed.TotalMilliseconds:F0}ms)，開始安全握手: {remoteEpStr}");
-                                    await HandleClientStreamAsync(udpStream, remoteEpStr, ct, punchResult.PathContext, client).ConfigureAwait(false);
-                                }
-                                else
-                                {
-                                    Log.Warn($"[HostServer] WAN P2P 打洞失敗 (Attempt={punchResult.ConnectionAttemptId}, Session={sess.SessionId}, SelectedProtocol=UDP, ConnectionEstablishmentTime={punchResult.Elapsed.TotalMilliseconds:F0}ms, Reason={punchResult.FinalFailureReason}, Rounds={punchResult.TotalRoundsAttempted})");
-                                }
-                            }
-                            catch (Exception ex)
+                    var incoming = await client.GetIncomingSessionsAsync(ct).ConfigureAwait(false);
+                    foreach (var sess in incoming)
+                    {
+                        if (handledSessions.TryAdd(sess.SessionId, now))
+                        {
+                            Log.Info($"[HostServer] 收到 WAN 連線請求，來自裝置: {sess.SourceDeviceId} (Session: {sess.SessionId})");
+                            var capturedSess = sess;
+                            _ = Task.Run(async () =>
                             {
-                                Log.Warn($"[HostServer] 處理 WAN 連線請求失敗: {ex.Message}");
-                            }
-                        }, ct);
+                                try
+                                {
+                                    var retryOpts = UdpHolePuncher.BuildRetryOptionsFromTimeout(
+                                        timeoutMs: 22000,
+                                        gatheringOptions: new IceGatheringOptions
+                                        {
+                                            StunTimeoutMs = 1500,
+                                            DiscoveryOptions = new NetworkDiscoveryOptions { VpnPolicy = _config.VpnCandidatePolicy }
+                                        },
+                                        retainStandbyBindingsForMonitoring: true);
+                                    var punchResult = await UdpHolePuncher.PunchHoleWithRetryAsync(
+                                        client,
+                                        capturedSess.SessionId,
+                                        client.Identity.DeviceId,
+                                        capturedSess.SourceDeviceId,
+                                        isInitiator: false,
+                                        retryOptions: retryOpts,
+                                        ct: ct).ConfigureAwait(false);
+                                    var udpStream = punchResult.Stream;
+
+                                    if (udpStream != null)
+                                    {
+                                        var remoteEpStr = udpStream.RemoteEndPoint?.ToString() ?? "P2P-UDP";
+                                        Log.Info($"[HostServer] WAN P2P 通道建立成功 (Attempt={punchResult.ConnectionAttemptId}, Session={capturedSess.SessionId}, Rounds={punchResult.TotalRoundsAttempted}, SelectedProtocol=UDP, ConnectionEstablishmentTime={punchResult.Elapsed.TotalMilliseconds:F0}ms)，開始安全握手: {remoteEpStr}");
+                                        await HandleClientStreamAsync(udpStream, remoteEpStr, ct, punchResult.PathContext, client).ConfigureAwait(false);
+                                    }
+                                    else
+                                    {
+                                        Log.Warn($"[HostServer] WAN P2P 打洞失敗 (Attempt={punchResult.ConnectionAttemptId}, Session={capturedSess.SessionId}, SelectedProtocol=UDP, ConnectionEstablishmentTime={punchResult.Elapsed.TotalMilliseconds:F0}ms, Reason={punchResult.FinalFailureReason}, Rounds={punchResult.TotalRoundsAttempted})");
+                                    }
+                                }
+                                catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+                                catch (Exception ex)
+                                {
+                                    Log.Warn($"[HostServer] 處理 WAN 連線請求失敗: {ex.Message}");
+                                }
+                            });
+                        }
                     }
                 }
-            }
-            catch (OperationCanceledException) { break; }
-            catch (Exception ex)
-            {
-                Log.Warn($"[HostServer] 查詢 WAN 請求異常: {ex.Message}");
-            }
+                catch (OperationCanceledException) { break; }
+                catch (ObjectDisposedException) { break; }
+                catch (Exception ex)
+                {
+                    Log.Warn($"[HostServer] 查詢 WAN 請求異常: {ex.Message}");
+                }
 
-            try { await Task.Delay(100, ct).ConfigureAwait(false); } catch { break; }
+                if (ct.IsCancellationRequested || _disposed || Volatile.Read(ref _wanEpoch) != epoch) break;
+
+                try
+                {
+                    var waitTime = client.IsWebSocketConnected
+                        ? TimeSpan.FromSeconds(15)
+                        : TimeSpan.FromMilliseconds(300);
+                    await client.WaitForIncomingSessionActivityAsync(waitTime, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { break; }
+                catch (ObjectDisposedException) { break; }
+            }
+        }
+        finally
+        {
+            try { loopCts.Dispose(); } catch { }
         }
     }
 
     private async Task HandleClientAsync(Socket socket, CancellationToken serverCt)
     {
-        var remoteEndpoint = socket.RemoteEndPoint?.ToString() ?? "Unknown";
-        Log.Info($"收到來自 {remoteEndpoint} 的區域網路 TCP 連線請求");
-        Stream stream = new NetworkStream(socket, ownsSocket: true);
-        await HandleClientStreamAsync(stream, remoteEndpoint, serverCt).ConfigureAwait(false);
+        IPEndPoint? remoteEp = null;
+        string remoteText = "Unknown";
+        try
+        {
+            remoteEp = socket.RemoteEndPoint as IPEndPoint;
+            remoteText = socket.RemoteEndPoint?.ToString() ?? "Unknown";
+        }
+        catch { }
+
+        if (remoteEp == null || !IsPermittedLanDirectAddress(remoteEp.Address))
+        {
+            Log.Warn($"[HostServer][R4] 拒絕來自非本機子網段位址 {remoteText} 的直接 TCP 連線");
+            try { socket.Dispose(); } catch { }
+            return;
+        }
+
+        Log.Info($"收到來自 {remoteText} 的區域網路 TCP 連線請求");
+        Stream stream;
+        try
+        {
+            var networkStream = new NetworkStream(socket, ownsSocket: true);
+            stream = new GracefulDisconnectStream(networkStream, socket, () => _disposed);
+        }
+        catch
+        {
+            try { socket.Dispose(); } catch { }
+            return;
+        }
+
+        await HandleClientStreamAsync(stream, remoteText, serverCt).ConfigureAwait(false);
     }
 
     private async Task HandleClientStreamAsync(
@@ -259,6 +386,7 @@ internal sealed class HostServer : IDisposable
             {
                 Log.Warn($"拒絕來自本機自己的連線請求 ({clientHello.ViewerId})");
                 await channel.SendAsync(new PacketWriter((byte)0xFF).Str("禁止連線到本機自己的 IP 或 ID！").ToArray(), cts.Token).ConfigureAwait(false);
+                (stream as GracefulDisconnectStream)?.Arm();
                 channel.Dispose();
                 return;
             }
@@ -267,6 +395,7 @@ internal sealed class HostServer : IDisposable
             {
                 Log.Warn($"主機忙碌中，拒絕來自 {clientHello.ViewerName} ({remoteEndpoint}) 的連線");
                 await channel.SendAsync(new PacketWriter((byte)0xFF).Str("主機正在使用中，同一時間僅允許一個連線").ToArray(), cts.Token).ConfigureAwait(false);
+                (stream as GracefulDisconnectStream)?.Arm();
                 channel.Dispose();
                 return;
             }
@@ -565,12 +694,40 @@ internal sealed class HostServer : IDisposable
             {
                 Log.Warn($"連線驗證失敗 ({remoteEndpoint}): {rejectReason}");
                 await channel.SendAsync(new PacketWriter((byte)0xFE).Str(rejectReason).ToArray(), cts.Token).ConfigureAwait(false);
+                (stream as GracefulDisconnectStream)?.Arm();
                 channel.Dispose();
                 return;
             }
 
-            // 3. 建立 HostSession 並於回覆 OK 前先行註冊 ActiveSession，避免控制端收到 OK 後立即查詢 ActiveSession 出現競態
+            // 3. 建立 HostSession 並於回覆 OK 前先行原子註冊 ActiveSession，避免併發握手覆寫或控制端競態
             var session = new HostSession(channel, clientHello, remoteEndpoint, _ui);
+            bool alreadyOccupied = false;
+            lock (_sessionLock)
+            {
+                if (_activeSession != null)
+                {
+                    alreadyOccupied = true;
+                }
+                else
+                {
+                    _activeSession = session;
+                }
+            }
+
+            if (alreadyOccupied)
+            {
+                Log.Warn($"主機忙碌中（併發握手競態），拒絕來自 {clientHello.ViewerName} ({remoteEndpoint}) 的連線");
+                try
+                {
+                    await channel.SendAsync(new PacketWriter((byte)0xFF).Str("主機正在使用中，同一時間僅允許一個連線").ToArray(), cts.Token).ConfigureAwait(false);
+                }
+                catch { }
+                (stream as GracefulDisconnectStream)?.Arm();
+                session.Dispose();
+                channel.Dispose();
+                return;
+            }
+
             P2PPathMonitor? pathMonitor = null;
             if (stream is ReliableUdpStream udpStream && pathContext != null)
             {
@@ -591,11 +748,9 @@ internal sealed class HostServer : IDisposable
                 Volatile.Write(ref _activePathMonitor, pathMonitor);
             }
 
-            lock (_sessionLock)
-            {
-                _activeSession = session;
-            }
             UpdateAdvert();
+
+            (stream as GracefulDisconnectStream)?.Arm();
 
             try
             {
@@ -639,12 +794,22 @@ internal sealed class HostServer : IDisposable
         catch (OperationCanceledException)
         {
             Log.Info($"連線處理逾時或已取消 ({remoteEndpoint})");
-            channel?.Dispose();
         }
         catch (Exception ex)
         {
             Log.Error($"處理客戶端連線發生異常 ({remoteEndpoint})", ex);
-            channel?.Dispose();
+        }
+        finally
+        {
+            if (channel != null)
+            {
+                try { channel.Dispose(); } catch { }
+            }
+            else
+            {
+                try { stream.Dispose(); } catch { }
+            }
+            try { pathContext?.Dispose(); } catch { }
         }
     }
 
@@ -658,14 +823,129 @@ internal sealed class HostServer : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _cts.Cancel();
-        _wanCts?.Cancel();
-        _wanCts?.Dispose();
+        CancellationTokenSource? wanCtsToCancel;
+        Task? acceptTask;
+        Task? wanTask;
+
+        lock (_wanLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _wanEpoch++;
+            wanCtsToCancel = _wanCts;
+            _wanCts = null;
+            _signalingClient = null;
+            acceptTask = _acceptTask;
+            wanTask = _wanListenerTask;
+        }
+
+        try { wanCtsToCancel?.Cancel(); } catch { }
+        try { _cts.Cancel(); } catch { }
         DisconnectActiveSession();
         try { _listener?.Stop(); } catch { }
         _listener = null;
-        if (_ownsIdentity) _identity.Dispose();
+
+        try { acceptTask?.Wait(150); } catch { }
+        try { wanTask?.Wait(150); } catch { }
+        try { _cts.Dispose(); } catch { }
+        if (_ownsIdentity)
+        {
+            try { _identity.Dispose(); } catch { }
+        }
+    }
+
+    private sealed class GracefulDisconnectStream : Stream
+    {
+        private readonly NetworkStream _inner;
+        private readonly Socket _socket;
+        private readonly Func<bool> _isServerDisposed;
+        private int _armed;
+        private int _disposed;
+
+        public GracefulDisconnectStream(NetworkStream inner, Socket socket, Func<bool> isServerDisposed)
+        {
+            _inner = inner;
+            _socket = socket;
+            _isServerDisposed = isServerDisposed;
+        }
+
+        public void Arm() => Volatile.Write(ref _armed, 1);
+
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => _inner.CanSeek;
+        public override bool CanWrite => _inner.CanWrite;
+        public override bool CanTimeout => _inner.CanTimeout;
+        public override long Length => _inner.Length;
+        public override long Position { get => _inner.Position; set => _inner.Position = value; }
+        public override int ReadTimeout { get => _inner.ReadTimeout; set => _inner.ReadTimeout = value; }
+        public override int WriteTimeout { get => _inner.WriteTimeout; set => _inner.WriteTimeout = value; }
+
+        public override void Flush() => _inner.Flush();
+        public override Task FlushAsync(CancellationToken cancellationToken) => _inner.FlushAsync(cancellationToken);
+
+        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+        public override int Read(Span<byte> buffer) => _inner.Read(buffer);
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            _inner.ReadAsync(buffer, offset, count, cancellationToken);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            _inner.ReadAsync(buffer, cancellationToken);
+
+        public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+        public override void Write(ReadOnlySpan<byte> buffer) => _inner.Write(buffer);
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            _inner.WriteAsync(buffer, offset, count, cancellationToken);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            _inner.WriteAsync(buffer, cancellationToken);
+
+        public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
+        public override void SetLength(long value) => _inner.SetLength(value);
+
+        protected override void Dispose(bool disposing)
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                base.Dispose(disposing);
+                return;
+            }
+
+            if (disposing)
+            {
+                if (Volatile.Read(ref _armed) != 0 && !_isServerDisposed())
+                {
+                    try { _inner.Flush(); } catch { }
+                    try { _socket.Shutdown(SocketShutdown.Send); } catch { }
+
+                    byte[] drainBuf = System.Buffers.ArrayPool<byte>.Shared.Rent(4096);
+                    try
+                    {
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        while (sw.ElapsedMilliseconds < 50 && !_isServerDisposed())
+                        {
+                            int remainingUs = (int)Math.Clamp((50 - sw.ElapsedMilliseconds) * 1000, 1000, 50_000);
+                            if (!_socket.Poll(remainingUs, SelectMode.SelectRead))
+                            {
+                                break;
+                            }
+
+                            int read = _socket.Receive(drainBuf, 0, drainBuf.Length, SocketFlags.None, out var sockErr);
+                            if ((read == 0 && sockErr == SocketError.Success) ||
+                                (sockErr != SocketError.Success && sockErr != SocketError.WouldBlock))
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        System.Buffers.ArrayPool<byte>.Shared.Return(drainBuf);
+                    }
+                }
+
+                try { _inner.Dispose(); } catch { }
+            }
+
+            base.Dispose(disposing);
+        }
     }
 }

@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
 using System.Net;
@@ -6,11 +8,213 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Channels;
 using RemoteDesk.Common;
 using RemoteDesk.Native;
 using RemoteDesk.Net;
 
 namespace RemoteDesk.Viewer;
+
+internal static class CursorHandleManager
+{
+    private static readonly object SyncRoot = new();
+    private static readonly HashSet<IntPtr> OwnedHandles = new();
+    private static readonly Dictionary<IntPtr, int> CanvasPins = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Cursor, object> DestroyedCursors = new();
+    private static readonly object DestroyedSentinel = new();
+
+    public static void RegisterOwned(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero) return;
+        lock (SyncRoot)
+        {
+            OwnedHandles.Add(handle);
+        }
+    }
+
+    public static bool IsOwned(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero) return false;
+        lock (SyncRoot)
+        {
+            return OwnedHandles.Contains(handle);
+        }
+    }
+
+    public static bool IsDestroyed(Cursor? cursor)
+    {
+        if (cursor == null) return false;
+        lock (SyncRoot)
+        {
+            return DestroyedCursors.TryGetValue(cursor, out _);
+        }
+    }
+
+    public static void PinForCanvas(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero) return;
+        lock (SyncRoot)
+        {
+            CanvasPins[handle] = CanvasPins.TryGetValue(handle, out int c) ? c + 1 : 1;
+        }
+    }
+
+    public static void UnpinForCanvas(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero) return;
+        lock (SyncRoot)
+        {
+            if (CanvasPins.TryGetValue(handle, out int count))
+            {
+                if (count <= 1)
+                {
+                    CanvasPins.Remove(handle);
+                }
+                else
+                {
+                    CanvasPins[handle] = count - 1;
+                }
+            }
+        }
+    }
+
+    public static bool IsPinnedByCanvas(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero) return false;
+        lock (SyncRoot)
+        {
+            return CanvasPins.TryGetValue(handle, out int c) && c > 0;
+        }
+    }
+
+    public static bool TrySanitizeAndPin(Cursor? cursor, out Cursor sanitized, out IntPtr pinnedHandle)
+    {
+        sanitized = Cursors.Default;
+        pinnedHandle = IntPtr.Zero;
+        if (cursor == null) return false;
+
+        lock (SyncRoot)
+        {
+            if (DestroyedCursors.TryGetValue(cursor, out _))
+                return false;
+
+            IntPtr handle;
+            try
+            {
+                handle = cursor.Handle;
+            }
+            catch
+            {
+                return false;
+            }
+
+            if (handle == IntPtr.Zero)
+                return false;
+
+            if (OwnedHandles.Contains(handle))
+            {
+                CanvasPins[handle] = CanvasPins.TryGetValue(handle, out int count) ? count + 1 : 1;
+                sanitized = cursor;
+                pinnedHandle = handle;
+                return true;
+            }
+
+            if (ReferenceEquals(cursor, Cursors.Default) || ReferenceEquals(cursor, Cursors.Arrow))
+            {
+                sanitized = cursor;
+                return false;
+            }
+
+            if (Win32.GetIconInfo(handle, out var info))
+            {
+                if (info.hbmColor != IntPtr.Zero) Win32.DeleteObject(info.hbmColor);
+                if (info.hbmMask != IntPtr.Zero) Win32.DeleteObject(info.hbmMask);
+                sanitized = cursor;
+                return false;
+            }
+
+            return false;
+        }
+    }
+
+    public static void UnpinAndDisposeIfOwned(Cursor? cursor, IntPtr knownHandle = default)
+    {
+        if (cursor == null && knownHandle == IntPtr.Zero) return;
+        bool shouldDestroy = false;
+        IntPtr handleToDestroy = IntPtr.Zero;
+
+        lock (SyncRoot)
+        {
+            IntPtr handle = knownHandle;
+            if (handle == IntPtr.Zero && cursor != null && !DestroyedCursors.TryGetValue(cursor, out _))
+            {
+                try { handle = cursor.Handle; } catch { handle = IntPtr.Zero; }
+            }
+
+            if (handle != IntPtr.Zero)
+            {
+                if (CanvasPins.TryGetValue(handle, out int count))
+                {
+                    if (count <= 1) CanvasPins.Remove(handle);
+                    else CanvasPins[handle] = count - 1;
+                }
+
+                if ((!CanvasPins.TryGetValue(handle, out int remaining) || remaining <= 0) &&
+                    OwnedHandles.Remove(handle))
+                {
+                    if (cursor != null)
+                        DestroyedCursors.AddOrUpdate(cursor, DestroyedSentinel);
+                    shouldDestroy = true;
+                    handleToDestroy = handle;
+                }
+            }
+        }
+
+        if (shouldDestroy)
+        {
+            if (cursor != null) { try { cursor.Dispose(); } catch { } }
+            try { Win32.DestroyIcon(handleToDestroy); } catch { }
+        }
+    }
+
+    public static void DisposeIfOwned(Cursor? cursor)
+    {
+        if (cursor == null) return;
+        bool shouldDestroy = false;
+        IntPtr handleToDestroy = IntPtr.Zero;
+
+        lock (SyncRoot)
+        {
+            if (DestroyedCursors.TryGetValue(cursor, out _))
+                return;
+
+            IntPtr handle;
+            try
+            {
+                handle = cursor.Handle;
+            }
+            catch
+            {
+                return;
+            }
+
+            if (handle != IntPtr.Zero &&
+                (!CanvasPins.TryGetValue(handle, out int pins) || pins <= 0) &&
+                OwnedHandles.Remove(handle))
+            {
+                DestroyedCursors.AddOrUpdate(cursor, DestroyedSentinel);
+                shouldDestroy = true;
+                handleToDestroy = handle;
+            }
+        }
+
+        if (shouldDestroy)
+        {
+            try { cursor.Dispose(); } catch { }
+            try { Win32.DestroyIcon(handleToDestroy); } catch { }
+        }
+    }
+}
 
 /// <summary>
 /// 當目標遠端設備已啟用密碼保護，但控制端尚未提供密碼時拋出之例外。
@@ -27,25 +231,40 @@ public class NeedPasswordException : UnauthorizedAccessException
     }
 }
 
-internal sealed class ViewerSession : IDisposable
+internal sealed class ViewerSession : IDisposable, IAsyncDisposable
 {
     private readonly ViewerConfig _config;
     private readonly LanDiscovery _discovery;
-    private readonly FrameDecoder _decoder = new();
-    private readonly CancellationTokenSource _cts = new();
+    private FrameDecoder _decoder;
+    private readonly CancellationTokenSource _sessionCts = new();
+    private CancellationTokenSource _connCts;
 
     private TcpClient? _tcp;
     private Stream? _underlyingStream;
     private SecureChannel? _channel;
     private Task? _recvTask;
+    private Task? _decodeTask;
     private Task? _pingTask;
+    private Channel<DecodeWorkItem>? _decodeChannel;
     private P2PPathSessionContext? _pathContext;
     private P2PPathMonitor? _pathMonitor;
     private P2PPathMonitorOptions? _pathMonitorOptionsForTest;
     private string? _activeSignalingSessionId;
     private volatile bool _peerClosedCleanly;
-    private bool _disposed;
+    private volatile bool _hasConnectedOnce;
+    private string? _lastPassword;
+    private bool _lastForceInteractive;
+    private int _disposed;
     private int _disconnectedFired;
+    private int _isReconnecting;
+    private int _reconnectInProgress;
+    private int _reconnectAttemptCount;
+    private long _lastInboundActivityTicks;
+    private long _lastPongTicks;
+    private const int MaxEmittedCursors = 64;
+    private readonly ConcurrentQueue<(Cursor Cursor, IntPtr Handle)> _emittedCustomCursors = new();
+
+    private readonly record struct DecodeWorkItem(HostMsg MsgType, PooledPacket Packet);
 
     private void FireDisconnected(string reason)
     {
@@ -55,8 +274,15 @@ internal sealed class ViewerSession : IDisposable
         }
     }
 
-    public FrameDecoder Decoder => _decoder;
-    public bool IsConnected => _channel != null && !_cts.IsCancellationRequested;
+    public FrameDecoder Decoder => Volatile.Read(ref _decoder);
+    public bool IsConnected => Volatile.Read(ref _channel) != null && !_sessionCts.IsCancellationRequested && Volatile.Read(ref _disposed) == 0;
+    public int PingIntervalMs { get; set; } = 2000;
+    public int PongTimeoutMs { get; set; } = 8000;
+    public bool AutoReconnectEnabled { get; set; } = true;
+    public int MaxReconnectAttempts { get; set; } = 3;
+    public int ReconnectBaseDelayMs { get; set; } = 1000;
+    public bool IsReconnecting => Volatile.Read(ref _isReconnecting) != 0;
+    public int ReconnectAttemptCount => Volatile.Read(ref _reconnectAttemptCount);
 
     public string TargetIdOrHost { get; }
     public string HostDeviceId { get; private set; } = "";
@@ -101,6 +327,8 @@ internal sealed class ViewerSession : IDisposable
 
     public event Action? Connected;
     public event Action<string>? Disconnected;
+    public event Action<int, int, string>? Reconnecting;
+    public event Action? Reconnected;
     public event Action<Rectangle, uint>? FrameReceived;
     public event Action<List<MonitorInfo>, string>? MonitorsUpdated;
     public event Action<Cursor?>? CursorShapeChanged;
@@ -143,6 +371,17 @@ internal sealed class ViewerSession : IDisposable
     private ResolutionLevel _lastLoggedTelemetryLevel;
     private bool _lastLoggedCongestionWarning;
 
+    private FrameDecoder CreateConfiguredDecoder()
+    {
+        var dec = new FrameDecoder();
+        dec.DesyncDetected += () =>
+        {
+            Log.Warn("[ViewerSession] 偵測到畫面基準版本不一致 (Desync Detected)，立即發送高優先權 Keyframe 請求！");
+            RequestKeyframe();
+        };
+        return dec;
+    }
+
     public ViewerSession(
         string targetIdOrHost,
         ViewerConfig config,
@@ -160,23 +399,86 @@ internal sealed class ViewerSession : IDisposable
         _discovery = discovery;
         _selfDeviceId = selfDeviceId;
         _signalingClient = signalingClient;
-
-        // 當解碼器偵測到底層 FrameVersion 不一致 (例如封包遺失或版本跳躍) 時，立即以高優先權向主機發起 Keyframe 重新同步
-        _decoder.DesyncDetected += () =>
-        {
-            Log.Warn("[ViewerSession] 偵測到畫面基準版本不一致 (Desync Detected)，立即發送高優先權 Keyframe 請求！");
-            RequestKeyframe();
-        };
+        _connCts = CancellationTokenSource.CreateLinkedTokenSource(_sessionCts.Token);
+        _decoder = CreateConfiguredDecoder();
 
         if (identity != null)
         {
             _identity = identity;
             _ownsIdentity = false;
         }
+        else if (signalingClient != null)
+        {
+            _identity = signalingClient.Identity;
+            _ownsIdentity = false;
+        }
+        else if (!string.IsNullOrWhiteSpace(selfDeviceId))
+        {
+            _identity = DeviceIdentity.LoadOrCreate(AppConfig.IdentityDirectory, selfDeviceId, Environment.MachineName);
+            _ownsIdentity = true;
+        }
         else
         {
             _identity = DeviceIdentity.LoadOrCreate(AppConfig.DataDirectory, config.ViewerId, Environment.MachineName);
             _ownsIdentity = true;
+        }
+    }
+
+    private static void ParseHostAndPort(string cleanTarget, out string host, out int port)
+    {
+        host = cleanTarget;
+        port = Protocol.DefaultTcpPort;
+
+        if (cleanTarget.StartsWith('['))
+        {
+            int closeIdx = cleanTarget.IndexOf(']');
+            if (closeIdx <= 1)
+                throw new ArgumentException($"無效的 IPv6 位址格式: {cleanTarget}");
+
+            host = cleanTarget.Substring(1, closeIdx - 1);
+            if (closeIdx + 1 < cleanTarget.Length)
+            {
+                if (cleanTarget[closeIdx + 1] != ':' ||
+                    !int.TryParse(cleanTarget[(closeIdx + 2)..], out port) ||
+                    port < 1 ||
+                    port > 65535)
+                {
+                    throw new ArgumentException($"無效的連線連接埠格式: {cleanTarget}");
+                }
+            }
+            return;
+        }
+
+        if (IPAddress.TryParse(cleanTarget, out _))
+        {
+            host = cleanTarget;
+            return;
+        }
+
+        int colonIdx = cleanTarget.LastIndexOf(':');
+        if (colonIdx > 0 && cleanTarget.IndexOf(':') == colonIdx)
+        {
+            host = cleanTarget[..colonIdx];
+            if (!int.TryParse(cleanTarget[(colonIdx + 1)..], out port) || port < 1 || port > 65535)
+            {
+                throw new ArgumentException($"無效的連線連接埠格式: {cleanTarget}");
+            }
+        }
+        else if (colonIdx >= 0)
+        {
+            string maybeHost = cleanTarget[..colonIdx];
+            if (IPAddress.TryParse(maybeHost, out _) &&
+                int.TryParse(cleanTarget[(colonIdx + 1)..], out int parsedPort) &&
+                parsedPort >= 1 &&
+                parsedPort <= 65535)
+            {
+                host = maybeHost;
+                port = parsedPort;
+            }
+            else
+            {
+                throw new ArgumentException($"無效的連線目標格式: {cleanTarget}");
+            }
         }
     }
 
@@ -187,10 +489,15 @@ internal sealed class ViewerSession : IDisposable
         ProtocolCapabilities offeredCapabilities,
         CancellationToken ct)
     {
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (!RemoteDesk.Host.HostServer.IsPermittedLanDirectAddress(ip))
+            return null;
         if (!IPAddress.IsLoopback(ip) && NetworkHelper.IsLocalAddress(ip))
             return null;
 
-        var fastTcp = new TcpClient(AddressFamily.InterNetwork);
+        var fastTcp = new TcpClient(ip.AddressFamily);
+        Stream? probeStream = null;
+        SecureChannel? probeChannel = null;
         try
         {
             using (var quickCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
@@ -201,12 +508,13 @@ internal sealed class ViewerSession : IDisposable
             }
 
             SecureChannel.TuneSocket(fastTcp.Client);
-            Stream probeStream = fastTcp.GetStream();
+            probeStream = fastTcp.GetStream();
 
             using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             handshakeCts.CancelAfter(3000);
-            var (probeChannel, probeHello) = await SecureChannel.ClientHandshakeAsync(
+            var (ch, probeHello) = await SecureChannel.ClientHandshakeAsync(
                 probeStream, _identity.DeviceId, _identity.DeviceName, handshakeCts.Token, offeredCapabilities).ConfigureAwait(false);
+            probeChannel = ch;
 
             if (!string.Equals(probeHello.HostId, expectedHostId, StringComparison.OrdinalIgnoreCase))
             {
@@ -221,11 +529,15 @@ internal sealed class ViewerSession : IDisposable
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            try { probeChannel?.Dispose(); } catch { }
+            try { probeStream?.Dispose(); } catch { }
             try { fastTcp.Dispose(); } catch { }
             throw;
         }
         catch
         {
+            try { probeChannel?.Dispose(); } catch { }
+            try { probeStream?.Dispose(); } catch { }
             try { fastTcp.Dispose(); } catch { }
             return null;
         }
@@ -236,7 +548,16 @@ internal sealed class ViewerSession : IDisposable
     /// </summary>
     public async Task ConnectAsync(string? password, CancellationToken ct, bool forceInteractive = false)
     {
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token);
+        _lastPassword = password;
+        _lastForceInteractive = forceInteractive;
+        await ConnectCoreAsync(password, ct, forceInteractive, isReconnect: false).ConfigureAwait(false);
+        _hasConnectedOnce = true;
+    }
+
+    private async Task ConnectCoreAsync(string? password, CancellationToken ct, bool forceInteractive, bool isReconnect)
+    {
+        var connCts = Volatile.Read(ref _connCts);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, connCts.Token);
         var token = linkedCts.Token;
 
         string? activeSignalingSessionId = null;
@@ -244,10 +565,11 @@ internal sealed class ViewerSession : IDisposable
         {
             IPEndPoint? endpoint = null;
             Stream? stream = null;
-            const ProtocolCapabilities offeredCapabilities = ProtocolCapabilities.FrameSeqAck;
+            ProtocolCapabilities offeredCapabilities = ProtocolCapabilities.FrameSeqAck;
             SecureChannel? preverifiedChannel = null;
             ServerHello? preverifiedHello = null;
             string cleanTarget = TargetIdOrHost.Replace(" ", "").Trim();
+            bool isNineDigitId = cleanTarget.Length == 9 && cleanTarget.All(char.IsDigit);
 
             if (!string.IsNullOrEmpty(_selfDeviceId) && NetworkHelper.IsSelfTarget(cleanTarget, _selfDeviceId, _config.ViewerId))
             {
@@ -259,7 +581,7 @@ internal sealed class ViewerSession : IDisposable
             }
 
             // 判斷是否為 9 位數 ID
-            if (cleanTarget.Length == 9 && cleanTarget.All(char.IsDigit))
+            if (isNineDigitId)
             {
                 Log.Info($"正在尋找裝置 ID: {cleanTarget}...");
                 DiscoveredDevice? resolved = null;
@@ -272,14 +594,29 @@ internal sealed class ViewerSession : IDisposable
 
                 if (resolved != null &&
                     !resolved.Address.Equals(IPAddress.None) &&
+                    RemoteDesk.Host.HostServer.IsPermittedLanDirectAddress(resolved.Address) &&
                     !NetworkHelper.IsLocalAddress(resolved.Address))
                 {
-                    endpoint = resolved.EndPoint;
-                    Log.Info($"[區網探索成功] 找到裝置 {cleanTarget} -> {endpoint} (採用內網高速直連)");
+                    var verified = await TryProbeLanEndpointAsync(
+                        resolved.Address, resolved.Port, cleanTarget, offeredCapabilities, token).ConfigureAwait(false);
+                    if (verified != null)
+                    {
+                        _tcp = verified.Value.Tcp;
+                        stream = verified.Value.Stream;
+                        _underlyingStream = stream;
+                        preverifiedChannel = verified.Value.Channel;
+                        preverifiedHello = verified.Value.Hello;
+                        Log.Info($"[區網探索成功] 找到裝置 {cleanTarget} -> {resolved.EndPoint} (採用內網高速直連並已驗證裝置 ID)");
+                    }
+                    else
+                    {
+                        Log.Warn($"[區網探索] {resolved.EndPoint} 無法完成探測或裝置 ID 不符，將改由中央伺服器協調連線。");
+                    }
                 }
-                else if (_signalingClient != null)
+
+                if (stream == null && _signalingClient != null)
                 {
-                    // 2. 區網未找到，向中央協調伺服器查詢目標裝置在線狀態並發起 P2P 打洞
+                    // 2. 區網未找到或探測失敗，向中央協調伺服器查詢目標裝置在線狀態並發起 P2P 打洞
                     Log.Info($"區網廣播未搜尋到，正在向中央伺服器查詢裝置 {cleanTarget}...");
                     DeviceEndpointInfo? dev = null;
                     try
@@ -291,6 +628,11 @@ internal sealed class ViewerSession : IDisposable
                         Log.Warn($"伺服器查詢發生錯誤: {ex.Message}");
                     }
 
+                    if (dev == null && _signalingClient.LastUpgradeNotice is { IsMandatory: true } upgradeNotice)
+                    {
+                        throw new InvalidOperationException(upgradeNotice.Message);
+                    }
+
                     if (dev != null && dev.IsOnline)
                     {
                         // 2a. 若對方回報有內網 IP 且與本機處於同一子網段，先嘗試高速內網 TCP 探測並驗證目標 HostId 相符，避免誤連本機或撞名私網主機
@@ -300,6 +642,7 @@ internal sealed class ViewerSession : IDisposable
                             foreach (var lip in dev.LocalIps)
                             {
                                 if (IPAddress.TryParse(lip, out var parsedLip) &&
+                                    RemoteDesk.Host.HostServer.IsPermittedLanDirectAddress(parsedLip) &&
                                     (!NetworkHelper.IsLocalAddress(parsedLip) || IPAddress.IsLoopback(parsedLip)) &&
                                     NetworkHelper.IsInSameSubnet(parsedLip))
                                 {
@@ -326,9 +669,14 @@ internal sealed class ViewerSession : IDisposable
                             string? sessionId = await _signalingClient.CreateSessionAsync(cleanTarget, token).ConfigureAwait(false);
                             if (string.IsNullOrEmpty(sessionId))
                             {
+                                if (_signalingClient.LastUpgradeNotice is { IsMandatory: true } sessionUpgradeNotice)
+                                {
+                                    throw new InvalidOperationException(sessionUpgradeNotice.Message);
+                                }
                                 throw new InvalidOperationException($"向中央伺服器建立工作階段失敗，請確認與 Signaling Server 通訊正常。");
                             }
                             activeSignalingSessionId = sessionId;
+                            _activeSignalingSessionId = sessionId;
 
                             Log.Info($"[P2P/ICE] 正在執行 STUN 候選端點收集、UDP Hole Punching 與失敗分類自動重試 (Session: {sessionId})...");
                             var retryOpts = UdpHolePuncher.BuildRetryOptionsFromTimeout(
@@ -343,6 +691,7 @@ internal sealed class ViewerSession : IDisposable
                             {
                                 try { await _signalingClient.EndSessionAsync(sessionId, CancellationToken.None).ConfigureAwait(false); } catch { }
                                 activeSignalingSessionId = null;
+                                _activeSignalingSessionId = null;
                                 Log.Warn($"[P2P/ICE] 外網 P2P 直連失敗 (Attempt={punchResult.ConnectionAttemptId}, Session={sessionId}, SelectedProtocol=UDP, ConnectionEstablishmentTime={punchResult.Elapsed.TotalMilliseconds:F0}ms, TotalRetryCount={Math.Max(0, punchResult.TotalRoundsAttempted - 1)}, FinalFailureReason={punchResult.FinalFailureReason})");
                                 if (punchResult.FinalFailureReason == P2PFailureReason.Cancelled && token.IsCancellationRequested)
                                 {
@@ -366,40 +715,59 @@ internal sealed class ViewerSession : IDisposable
                         throw new InvalidOperationException($"在中央伺服器與區域網路中皆找不到裝置 ID {cleanTarget}。\n請確認 ID 是否輸入正確，且被控端電腦已開啟 RemoteDesk。");
                     }
                 }
-                else
+                else if (stream == null)
                 {
                     throw new InvalidOperationException($"在區網內找不到裝置 ID {cleanTarget}。\n請確認被控端已啟動並連上同一網路；若為跨網段/外網連線，請於設定中開啟中央協調伺服器。");
                 }
             }
             else
             {
-                // 視為主機名稱或 IP 地址 (支援 host:port 格式)
-                string host = cleanTarget;
-                int port = Protocol.DefaultTcpPort;
-                if (cleanTarget.Contains(':'))
+                // 視為主機名稱或 IP 地址 (支援 IPv4/IPv6/host:port 格式，並嚴格執行 R4 邊界檢查)
+                ParseHostAndPort(cleanTarget, out string host, out int port);
+
+                bool isLiteralIp = IPAddress.TryParse(host, out var literalIp);
+                if (_signalingClient != null && !isLiteralIp)
                 {
-                    var parts = cleanTarget.Split(':');
-                    host = parts[0];
-                    int.TryParse(parts[1], out port);
+                    throw new InvalidOperationException("已啟用中央協調伺服器，禁止使用主機名稱直接連線；請輸入 9 位數裝置 ID 透過中央伺服器協調連線 (R4)。");
                 }
 
-                var addresses = await Dns.GetHostAddressesAsync(host, token).ConfigureAwait(false);
-                var ip = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork)
-                         ?? addresses.FirstOrDefault();
-                if (ip == null) throw new InvalidOperationException($"無法解析主機名稱: {host}");
-                endpoint = new IPEndPoint(ip, port);
+                if (isLiteralIp && literalIp != null)
+                {
+                    if (literalIp.IsIPv4MappedToIPv6) literalIp = literalIp.MapToIPv4();
+                    if (!RemoteDesk.Host.HostServer.IsPermittedLanDirectAddress(literalIp))
+                    {
+                        throw new InvalidOperationException("禁止繞過中央協調伺服器直接連線至外部 IP 位址 (R4)；跨網段／外網連線請輸入 9 位數裝置 ID。");
+                    }
+                    endpoint = new IPEndPoint(literalIp, port);
+                }
+                else
+                {
+                    var addresses = await Dns.GetHostAddressesAsync(host, token).ConfigureAwait(false);
+                    var ip = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork && RemoteDesk.Host.HostServer.IsPermittedLanDirectAddress(a))
+                             ?? addresses.FirstOrDefault(RemoteDesk.Host.HostServer.IsPermittedLanDirectAddress);
+                    if (ip == null)
+                    {
+                        throw new InvalidOperationException($"目標主機名稱 {host} 解析結果非本機區域網路位址；外網連線必須透過中央協調伺服器 (R4)。");
+                    }
+                    if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+                    endpoint = new IPEndPoint(ip, port);
+                }
             }
 
             // 若尚未透過 UDP P2P 建立連線，則透過 TCP 連線
             if (stream == null)
             {
                 if (endpoint == null) throw new InvalidOperationException("無有效之連線端點位址");
+                if (!RemoteDesk.Host.HostServer.IsPermittedLanDirectAddress(endpoint.Address))
+                {
+                    throw new InvalidOperationException("禁止繞過中央協調伺服器直接連線至外部 IP 位址 (R4)。");
+                }
                 if (!string.IsNullOrEmpty(_selfDeviceId) && NetworkHelper.IsLocalAddress(endpoint.Address))
                 {
                     throw new InvalidOperationException("禁止連線到本機自己的 IP 或 ID！");
                 }
 
-                var tcp = new TcpClient(AddressFamily.InterNetwork);
+                var tcp = new TcpClient(endpoint.AddressFamily);
                 _tcp = tcp;
                 SecureChannel.TuneSocket(tcp.Client);
 
@@ -423,20 +791,22 @@ internal sealed class ViewerSession : IDisposable
             HostDeviceId = hello.HostId;
             HostDeviceName = hello.HostName;
 
+            if (isNineDigitId && !string.Equals(hello.HostId, cleanTarget, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"遠端主機回應的裝置 ID ({hello.HostId}) 與目標 ({cleanTarget}) 不符！");
+            }
+
             if (hello.HostId == _identity.DeviceId || hello.HostId == _config.ViewerId || (!string.IsNullOrEmpty(_selfDeviceId) && hello.HostId == _selfDeviceId))
             {
-                channel.Dispose();
-                _underlyingStream?.Dispose();
-                _underlyingStream = null;
-                _tcp?.Dispose();
-                _tcp = null;
                 throw new InvalidOperationException("禁止連線到本機自己的 IP 或 ID！");
             }
 
-        if (hello.Busy)
-        {
-            throw new InvalidOperationException($"主機 {hello.HostName} 目前忙碌中（已有其他連線進行中）。");
-        }
+            if (hello.Busy)
+            {
+                string busyMsg = $"主機 {hello.HostName} 目前忙碌中（已有其他連線進行中）。";
+                if (isReconnect) throw new IOException(busyMsg);
+                throw new InvalidOperationException(busyMsg);
+            }
 
         // 2. 身份驗證
         if (!string.IsNullOrEmpty(password) && !hello.HasPassword)
@@ -572,9 +942,10 @@ internal sealed class ViewerSession : IDisposable
 
         Log.Info($"成功連線至 {HostDeviceName} ({HostDeviceId})！");
 
-        // 3. 送出初始視訊品質設定與解析度模式
+        // 3. 送出初始視訊品質設定、輸入法模式與編解碼能力宣告
         SendVideoSettings(_config.Quality, _config.MaxFps, _config.Lossless, _config.ResolutionMode);
         SendImeMode(_config.ImeMode);
+        SendCodecCapabilities(MfCodecProbe.ProbeViewerSupportedCodecs());
 
         // 4. 若為 WAN UDP P2P 連線，啟動 Phase 5 P2P 路徑健康監控與自動重連協作
         if (_underlyingStream is ReliableUdpStream udpPathStream && _pathContext != null)
@@ -584,13 +955,13 @@ internal sealed class ViewerSession : IDisposable
                 _pathContext,
                 _signalingClient,
                 _pathMonitorOptionsForTest,
-                () => _peerClosedCleanly || _disposed);
-            _pathMonitor.PathRecoveryStarted += _ => _decoder.BeginPathReconnection();
+                () => _peerClosedCleanly || Volatile.Read(ref _disposed) != 0);
+            _pathMonitor.PathRecoveryStarted += _ => Decoder.BeginPathReconnection();
             _pathMonitor.PathRecoveryCompleted += report =>
             {
                 if (report.Succeeded)
                 {
-                    _decoder.CompletePathReconnection();
+                    Decoder.CompletePathReconnection();
                     if (IsConnected) RequestKeyframe();
                 }
             };
@@ -600,84 +971,326 @@ internal sealed class ViewerSession : IDisposable
                 FireDisconnected(reason == P2PPathFailureType.PeerSessionTerminated
                     ? "遠端工作階段已正常結束"
                     : "遠端主機已主動結束連線");
-                _cts.Cancel();
+                try { _sessionCts.Cancel(); } catch { }
             };
             _pathMonitor.PathPermanentlyFailed += (reason, detail) =>
             {
-                FireDisconnected($"P2P 連線中斷且無法自動恢復 ({reason}): {detail}");
-                _cts.Cancel();
+                TriggerConnectionLoss($"P2P 連線中斷且無法自動恢復 ({reason}): {detail}", channel);
             };
         }
 
-        Connected?.Invoke();
-        _recvTask = Task.Run(ReceiveLoopAsync);
-        _pingTask = Task.Run(PingLoopAsync);
+        long initialTicks = Stopwatch.GetTimestamp();
+        Interlocked.Exchange(ref _lastInboundActivityTicks, initialTicks);
+        Interlocked.Exchange(ref _lastPongTicks, initialTicks);
+
+        if (!isReconnect)
+        {
+            Connected?.Invoke();
+        }
+        var activeConnCt = connCts.Token;
+        var decChan = Channel.CreateBounded<DecodeWorkItem>(new BoundedChannelOptions(8)
+        {
+            SingleReader = false,
+            SingleWriter = true,
+            FullMode = BoundedChannelFullMode.Wait
+        });
+        _decodeChannel = decChan;
+        _decodeTask = Task.Run(() => DecodeLoopAsync(decChan, channel, activeConnCt));
+        _recvTask = Task.Run(() => ReceiveLoopAsync(channel, decChan, activeConnCt));
+        _pingTask = Task.Run(() => PingLoopAsync(channel, activeConnCt));
     }
     catch
     {
-        EndActiveSignalingSessionBestEffort();
-        _pathMonitor?.Dispose();
-        _pathMonitor = null;
-        _pathContext?.Dispose();
-        _pathContext = null;
-        _channel?.Dispose();
-        _channel = null;
-        _underlyingStream?.Dispose();
-        _underlyingStream = null;
-        _tcp?.Dispose();
-        _tcp = null;
+        await EndActiveSignalingSessionAsync(timeoutMs: 350).ConfigureAwait(false);
+        CleanupActiveTransport();
         throw;
     }
 }
 
-    private async Task ReceiveLoopAsync()
+    private void CleanupActiveTransport()
     {
-        var ct = _cts.Token;
+        var decChan = Interlocked.Exchange(ref _decodeChannel, null);
+        if (decChan != null)
+        {
+            decChan.Writer.TryComplete();
+            while (decChan.Reader.TryRead(out var leftover))
+            {
+                try { leftover.Packet.Dispose(); } catch { }
+            }
+        }
+        try { _pathMonitor?.Dispose(); } catch { }
+        _pathMonitor = null;
+        try { _pathContext?.Dispose(); } catch { }
+        _pathContext = null;
+        try { _tcp?.Client?.Shutdown(SocketShutdown.Both); } catch { }
+        var ch = Interlocked.Exchange(ref _channel, null);
+        try { ch?.Dispose(); } catch { }
+        try { _underlyingStream?.Dispose(); } catch { }
+        _underlyingStream = null;
+        try { _tcp?.Dispose(); } catch { }
+        _tcp = null;
+    }
+
+    private void TriggerConnectionLoss(string reason, SecureChannel? lostChannel)
+    {
+        if (lostChannel != null && !ReferenceEquals(Volatile.Read(ref _channel), lostChannel))
+        {
+            return;
+        }
+
+        if (_peerClosedCleanly || _sessionCts.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+        {
+            if (_peerClosedCleanly)
+            {
+                FireDisconnected(reason);
+            }
+            Dispose();
+            return;
+        }
+
+        bool canReconnect = AutoReconnectEnabled &&
+                            MaxReconnectAttempts > 0 &&
+                            _hasConnectedOnce &&
+                            !_peerClosedCleanly &&
+                            !_sessionCts.IsCancellationRequested &&
+                            Volatile.Read(ref _disposed) == 0;
+
+        if (!canReconnect)
+        {
+            FireDisconnected(reason);
+            Dispose();
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _reconnectInProgress, 1, 0) != 0)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _isReconnecting, 1);
+        _ = Task.Run(() => RunReconnectLoopAsync(reason));
+    }
+
+    private async Task RunReconnectLoopAsync(string initialReason)
+    {
+        string lastReason = initialReason;
+        bool reconnected = false;
         try
         {
-            while (!ct.IsCancellationRequested && _channel != null)
+            CancellationTokenSource oldConnCts;
+            lock (_telLock)
             {
-                var msg = await _channel.ReceiveAsync(ct).ConfigureAwait(false);
-                if (msg.Length == 0) continue;
-                Dispatch(msg);
+                oldConnCts = _connCts;
+            }
+            try { oldConnCts.Cancel(); } catch { }
+            await EndActiveSignalingSessionAsync(timeoutMs: 350).ConfigureAwait(false);
+            CleanupActiveTransport();
+            try { oldConnCts.Dispose(); } catch { }
+
+            int maxAttempts = Math.Max(0, MaxReconnectAttempts);
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                if (_sessionCts.IsCancellationRequested || _peerClosedCleanly || Volatile.Read(ref _disposed) != 0)
+                {
+                    break;
+                }
+
+                Volatile.Write(ref _reconnectAttemptCount, attempt);
+                try { Reconnecting?.Invoke(attempt, maxAttempts, lastReason); } catch { }
+
+                int delayMs = ReconnectBaseDelayMs <= 0
+                    ? 0
+                    : (int)Math.Min(30_000L, (long)ReconnectBaseDelayMs << Math.Min(10, attempt - 1));
+                if (delayMs > 0)
+                {
+                    await Task.Delay(delayMs, _sessionCts.Token).ConfigureAwait(false);
+                }
+
+                if (_sessionCts.IsCancellationRequested || _peerClosedCleanly || Volatile.Read(ref _disposed) != 0)
+                {
+                    break;
+                }
+
+                var freshDecoder = CreateConfiguredDecoder();
+                var prevDecoder = Interlocked.Exchange(ref _decoder, freshDecoder);
+                try { prevDecoder.Dispose(); } catch { }
+
+                var newConnCts = CancellationTokenSource.CreateLinkedTokenSource(_sessionCts.Token);
+                var prevConnCts = Interlocked.Exchange(ref _connCts, newConnCts);
+                if (prevConnCts != null && !ReferenceEquals(prevConnCts, newConnCts))
+                {
+                    try { prevConnCts.Cancel(); } catch { }
+                    try { prevConnCts.Dispose(); } catch { }
+                }
+
+                using var attemptTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_sessionCts.Token);
+                attemptTimeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+
+                try
+                {
+                    await ConnectCoreAsync(_lastPassword, attemptTimeoutCts.Token, _lastForceInteractive, isReconnect: true)
+                        .ConfigureAwait(false);
+                    reconnected = true;
+                    break;
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    lastReason = ex.Message;
+                    try { newConnCts.Cancel(); } catch { }
+                    try { newConnCts.Dispose(); } catch { }
+                    break;
+                }
+                catch (OperationCanceledException) when (_sessionCts.IsCancellationRequested || _peerClosedCleanly || Volatile.Read(ref _disposed) != 0)
+                {
+                    try { newConnCts.Cancel(); } catch { }
+                    try { newConnCts.Dispose(); } catch { }
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    lastReason = ex.Message;
+                    try { newConnCts.Cancel(); } catch { }
+                    try { newConnCts.Dispose(); } catch { }
+                    Log.Warn($"[ViewerSession] 自動重連第 {attempt}/{maxAttempts} 次失敗: {ex.Message}");
+                }
             }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            Log.Info($"與遠端主機的連線中斷: {ex.Message}");
-            FireDisconnected(ex.Message);
+            lastReason = ex.Message;
         }
         finally
         {
-            Dispose();
+            Volatile.Write(ref _isReconnecting, 0);
+            Interlocked.Exchange(ref _reconnectInProgress, 0);
+        }
+
+        if (reconnected)
+        {
+            try { Reconnected?.Invoke(); } catch { }
+            return;
+        }
+
+        if (!_peerClosedCleanly && Volatile.Read(ref _disposed) == 0)
+        {
+            FireDisconnected(lastReason);
+        }
+        Dispose();
+    }
+
+    private async Task ReceiveLoopAsync(SecureChannel channel, Channel<DecodeWorkItem> decChan, CancellationToken connCt)
+    {
+        try
+        {
+            while (!connCt.IsCancellationRequested && ReferenceEquals(Volatile.Read(ref _channel), channel))
+            {
+                var pkt = await channel.ReceivePooledAsync(connCt).ConfigureAwait(false);
+                if (pkt.Length == 0)
+                {
+                    pkt.Dispose();
+                    continue;
+                }
+
+                Interlocked.Exchange(ref _lastInboundActivityTicks, Stopwatch.GetTimestamp());
+                var msgType = (HostMsg)pkt.Span[0];
+                if (msgType is HostMsg.VideoFrame or HostMsg.VideoCodecFrame or HostMsg.StreamConfig or HostMsg.StreamInfo)
+                {
+                    var item = new DecodeWorkItem(msgType, pkt);
+                    bool enqueued = false;
+                    try
+                    {
+                        await decChan.Writer.WriteAsync(item, connCt).ConfigureAwait(false);
+                        enqueued = true;
+                    }
+                    finally
+                    {
+                        if (!enqueued) pkt.Dispose();
+                    }
+                }
+                else
+                {
+                    using (pkt)
+                    {
+                        DispatchNonMedia(msgType, pkt.Span[1..]);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (_peerClosedCleanly && Volatile.Read(ref _isReconnecting) == 0 && ReferenceEquals(Volatile.Read(ref _channel), channel))
+            {
+                Dispose();
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Info($"與遠端主機的連線中斷: {ex.Message}");
+            TriggerConnectionLoss(ex.Message, channel);
+        }
+        finally
+        {
+            decChan.Writer.TryComplete();
         }
     }
 
-    internal void DispatchForTest(byte[] msg) => Dispatch(msg);
-
-    private void Dispatch(byte[] msg)
+    private async Task DecodeLoopAsync(Channel<DecodeWorkItem> decChan, SecureChannel channel, CancellationToken connCt)
     {
-        var r = new PacketReader(msg.AsSpan(1));
-        switch ((HostMsg)msg[0])
+        try
         {
-            case HostMsg.Disconnect:
+            while (await decChan.Reader.WaitToReadAsync(connCt).ConfigureAwait(false))
             {
-                Log.Info("遠端主機已結束連線");
-                _peerClosedCleanly = true;
-                _pathMonitor?.NotifyPeerClosedNormally("HostMsg.Disconnect received");
-                FireDisconnected("遠端主機已主動結束連線");
-                _cts.Cancel();
-                break;
+                while (decChan.Reader.TryRead(out var item))
+                {
+                    using (item.Packet)
+                    {
+                        if (connCt.IsCancellationRequested || !ReferenceEquals(Volatile.Read(ref _channel), channel))
+                            continue;
+                        var span = item.Packet.Span;
+                        if (span.Length < 1) continue;
+                        DispatchMedia(item.MsgType, span[1..]);
+                    }
+                }
             }
-            case HostMsg.MonitorList:
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            Log.Warn($"[ViewerSession] DecodeLoop 結束: {ex.Message}");
+        }
+        finally
+        {
+            while (decChan.Reader.TryRead(out var leftover))
             {
-                var (list, selected) = MessageCodec.ReadMonitorList(ref r);
-                Monitors = list;
-                SelectedMonitor = selected;
-                MonitorsUpdated?.Invoke(list, selected);
-                break;
+                try { leftover.Packet.Dispose(); } catch { }
             }
+        }
+    }
+
+    internal void DispatchForTest(byte[] msg) => Dispatch(msg.AsSpan());
+
+    private void Dispatch(ReadOnlySpan<byte> msg)
+    {
+        if (msg.Length == 0) return;
+        Interlocked.Exchange(ref _lastInboundActivityTicks, Stopwatch.GetTimestamp());
+        var msgType = (HostMsg)msg[0];
+        var payload = msg[1..];
+        if (msgType is HostMsg.VideoFrame or HostMsg.VideoCodecFrame or HostMsg.StreamConfig or HostMsg.StreamInfo)
+        {
+            DispatchMedia(msgType, payload);
+        }
+        else
+        {
+            DispatchNonMedia(msgType, payload);
+        }
+    }
+
+    private void DispatchMedia(HostMsg msgType, ReadOnlySpan<byte> payload)
+    {
+        var r = new PacketReader(payload);
+        switch (msgType)
+        {
             case HostMsg.StreamInfo:
             {
                 SelectedMonitor = r.Str();
@@ -687,7 +1300,6 @@ internal sealed class ViewerSession : IDisposable
                 OriginalHeight = h;
                 _decoder.Resize(w, h);
                 ResolutionChanged?.Invoke(w, h);
-                RequestKeyframe();
                 break;
             }
             case HostMsg.StreamConfig:
@@ -714,6 +1326,94 @@ internal sealed class ViewerSession : IDisposable
                 ResolutionChanged?.Invoke(origW, origH);
                 break;
             }
+            case HostMsg.VideoFrame:
+            {
+                LastFrameReceivedTicks = DateTime.UtcNow.Ticks;
+
+                var sw = Stopwatch.StartNew();
+                var dirty = _decoder.DecodeFrame(
+                    payload,
+                    out var seq,
+                    out _,
+                    out _,
+                    out _,
+                    out var pktCfgVer,
+                    out var decodeStatus);
+                sw.Stop();
+
+                if (decodeStatus == FrameDecodeStatus.Applied && pktCfgVer > StreamConfigVersion)
+                    StreamConfigVersion = pktCfgVer;
+                CompleteDecodedFrame(dirty, seq, decodeStatus, sw.Elapsed.TotalMilliseconds);
+                break;
+            }
+            case HostMsg.VideoCodecFrame:
+            {
+                LastFrameReceivedTicks = DateTime.UtcNow.Ticks;
+
+                var sw = Stopwatch.StartNew();
+                var dirty = _decoder.DecodeCodecFrame(
+                    payload,
+                    out var seq,
+                    out _,
+                    out _,
+                    out _,
+                    out var pktCfgVer,
+                    out var decodeStatus);
+                sw.Stop();
+
+                if (decodeStatus == FrameDecodeStatus.Applied && pktCfgVer > StreamConfigVersion)
+                    StreamConfigVersion = pktCfgVer;
+                CompleteDecodedFrame(dirty, seq, decodeStatus, sw.Elapsed.TotalMilliseconds);
+                break;
+            }
+        }
+    }
+
+    private void CompleteDecodedFrame(Rectangle dirty, uint seq, FrameDecodeStatus decodeStatus, double decodeMs)
+    {
+        LastDecodeStatusForTest = decodeStatus;
+        LastFrameDecodeCompletedTicks = DateTime.UtcNow.Ticks;
+        LastFrameDecodeDurationMs = decodeMs;
+
+        if (decodeStatus is FrameDecodeStatus.Applied or FrameDecodeStatus.EmptyNoChange or FrameDecodeStatus.StaleConfigVersion)
+        {
+            SendFrameAck(seq);
+        }
+
+        if (decodeStatus == FrameDecodeStatus.Applied && !dirty.IsEmpty)
+        {
+            Interlocked.Increment(ref _decodedFrameVersion);
+            lock (_telLock)
+            {
+                _decodedInWindow++;
+                _decodeMsSum += LastFrameDecodeDurationMs;
+            }
+            FrameReceived?.Invoke(dirty, seq);
+        }
+    }
+
+    private void DispatchNonMedia(HostMsg msgType, ReadOnlySpan<byte> payload)
+    {
+        var r = new PacketReader(payload);
+        switch (msgType)
+        {
+            case HostMsg.Disconnect:
+            {
+                Log.Info("遠端主機已結束連線");
+                _peerClosedCleanly = true;
+                _pathMonitor?.NotifyPeerClosedNormally("HostMsg.Disconnect received");
+                FireDisconnected("遠端主機已主動結束連線");
+                try { _sessionCts.Cancel(); } catch { }
+                break;
+            }
+            case HostMsg.MonitorList:
+            {
+                var (list, selected) = MessageCodec.ReadMonitorList(ref r);
+                Monitors = list;
+                SelectedMonitor = selected;
+                MonitorsUpdated?.Invoke(list, selected);
+                break;
+            }
             case HostMsg.StreamTelemetry:
             {
                 var telemetry = MessageCodec.ReadStreamTelemetry(ref r);
@@ -721,7 +1421,6 @@ internal sealed class ViewerSession : IDisposable
                 CurrentResolutionLevel = telemetry.Level;
                 if (_pendingMode is { } pendingMode && telemetry.Mode != pendingMode && (Environment.TickCount64 - _pendingModeSetAtMs) < 1500)
                 {
-                    // P1-01: 剛發起模式切換後、收到切換前在途的舊 Telemetry 時，不得將 UI 與 Session 暫態倒退回舊模式
                     CurrentResolutionMode = pendingMode;
                 }
                 else
@@ -735,50 +1434,6 @@ internal sealed class ViewerSession : IDisposable
                 TelemetryUpdated?.Invoke(telemetry);
                 break;
             }
-            case HostMsg.VideoFrame:
-            {
-                LastFrameReceivedTicks = DateTime.UtcNow.Ticks;
-
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                var dirty = _decoder.DecodeFrame(
-                    msg.AsSpan(1),
-                    out var seq,
-                    out _,
-                    out _,
-                    out _,
-                    out _,
-                    out var decodeStatus);
-                sw.Stop();
-
-                LastDecodeStatusForTest = decodeStatus;
-                LastFrameDecodeCompletedTicks = DateTime.UtcNow.Ticks;
-                LastFrameDecodeDurationMs = sw.Elapsed.TotalMilliseconds;
-
-                // P1-03 ACK/NACK 明確語意（與 Reliable UDP TypeAck 0x02 完全正交）：
-                // 1. TypeAck 0x02 由 ReliableUdpStream 在 Socket 接收/組裝成功時立即釋放傳輸層重傳視窗 (_sendWindowSemaphore)；
-                // 2. ViewerMsg.FrameAck 0x48 僅用於 HostSession 應用層擷取管線視窗 (_inflight, MaxInflight=2)；
-                // 3. 必須在 DecodeFrame 完成後才回傳 FrameAck：
-                //    - Applied / EmptyNoChange：正常套用後 ACK，讓 Host 取得真實解碼完成時序與背壓；
-                //    - StaleConfigVersion：安全丟棄（不改畫布、不計失敗、不重發 Keyframe），仍送出 FrameAck 釋放舊組態管線額度；
-                //    - Desynced / Failed：DecodeFrame 已透過 DesyncDetected 送出高優先權 RequestKeyframe (顯式 NACK)，
-                //      此處絕不誤送 FrameAck；Host 端收到 RequestKeyframe 會立即歸零 _inflight 並重新產生 FullFrame。
-                if (decodeStatus is FrameDecodeStatus.Applied or FrameDecodeStatus.EmptyNoChange or FrameDecodeStatus.StaleConfigVersion)
-                {
-                    SendFrameAck(seq);
-                }
-
-                if (decodeStatus == FrameDecodeStatus.Applied && !dirty.IsEmpty)
-                {
-                    Interlocked.Increment(ref _decodedFrameVersion);
-                    lock (_telLock)
-                    {
-                        _decodedInWindow++;
-                        _decodeMsSum += LastFrameDecodeDurationMs;
-                    }
-                    FrameReceived?.Invoke(dirty, seq);
-                }
-                break;
-            }
             case HostMsg.CursorShape:
             {
                 bool visible = r.Bool();
@@ -790,7 +1445,6 @@ internal sealed class ViewerSession : IDisposable
                 int stdId = r.I32();
                 if (stdId != 0)
                 {
-                    // 標準游標
                     var hCur = Win32.LoadCursor(IntPtr.Zero, stdId);
                     var cur = hCur != IntPtr.Zero ? new Cursor(hCur) : Cursors.Default;
                     CursorShapeChanged?.Invoke(cur);
@@ -800,7 +1454,14 @@ internal sealed class ViewerSession : IDisposable
                     int hx = r.I32(), hy = r.I32(), cw = r.I32(), ch = r.I32();
                     var bgra = r.Bytes();
                     var cur = CreateCustomCursor(cw, ch, hx, hy, bgra);
-                    CursorShapeChanged?.Invoke(cur);
+                    if (CursorShapeChanged != null)
+                    {
+                        CursorShapeChanged.Invoke(cur);
+                    }
+                    else
+                    {
+                        CursorHandleManager.DisposeIfOwned(cur);
+                    }
                 }
                 break;
             }
@@ -832,8 +1493,9 @@ internal sealed class ViewerSession : IDisposable
             case HostMsg.Pong:
             {
                 long sentTime = r.I64();
-                int rtt = (int)(Stopwatch.GetTimestamp() - sentTime);
-                int rttMs = (int)(rtt * 1000L / Stopwatch.Frequency);
+                long nowTicks = Stopwatch.GetTimestamp();
+                Interlocked.Exchange(ref _lastPongTicks, nowTicks);
+                int rttMs = Math.Max(0, (int)Stopwatch.GetElapsedTime(sentTime, nowTicks).TotalMilliseconds);
                 CurrentRttMs = rttMs;
                 RttUpdated?.Invoke(rttMs);
                 break;
@@ -841,7 +1503,7 @@ internal sealed class ViewerSession : IDisposable
         }
     }
 
-    private static Cursor? CreateCustomCursor(int w, int h, int hx, int hy, ReadOnlySpan<byte> bgra)
+    private unsafe Cursor? CreateCustomCursor(int w, int h, int hx, int hy, ReadOnlySpan<byte> bgra)
     {
         if (w <= 0 || h <= 0 || bgra.Length < w * h * 4) return Cursors.Default;
         try
@@ -850,21 +1512,61 @@ internal sealed class ViewerSession : IDisposable
             var bd = bmp.LockBits(new Rectangle(0, 0, w, h), System.Drawing.Imaging.ImageLockMode.WriteOnly, bmp.PixelFormat);
             try
             {
-                Marshal.Copy(bgra.ToArray(), 0, bd.Scan0, w * h * 4);
+                int rowBytes = w * 4;
+                fixed (byte* pSrc = bgra)
+                {
+                    if (bd.Stride == rowBytes)
+                    {
+                        Buffer.MemoryCopy(pSrc, (void*)bd.Scan0, (long)rowBytes * h, (long)rowBytes * h);
+                    }
+                    else
+                    {
+                        byte* dst = (byte*)bd.Scan0;
+                        for (int y = 0; y < h; y++)
+                            Buffer.MemoryCopy(pSrc + (long)y * rowBytes, dst + (long)y * bd.Stride, rowBytes, rowBytes);
+                    }
+                }
             }
             finally { bmp.UnlockBits(bd); }
 
-            var iconHandle = bmp.GetHicon();
-            if (Win32.GetIconInfo(iconHandle, out var iconInfo))
+            IntPtr iconHandle = bmp.GetHicon();
+            if (iconHandle == IntPtr.Zero) return Cursors.Default;
+            try
             {
-                iconInfo.xHotspot = hx;
-                iconInfo.yHotspot = hy;
-                iconInfo.fIcon = false;
-                var cursorHandle = Win32.CreateIconIndirect(ref iconInfo);
+                if (Win32.GetIconInfo(iconHandle, out var iconInfo))
+                {
+                    try
+                    {
+                        iconInfo.xHotspot = hx;
+                        iconInfo.yHotspot = hy;
+                        iconInfo.fIcon = false;
+                        var cursorHandle = Win32.CreateIconIndirect(ref iconInfo);
+                        if (cursorHandle != IntPtr.Zero)
+                        {
+                            CursorHandleManager.RegisterOwned(cursorHandle);
+                            var cursor = new Cursor(cursorHandle);
+                            while (_emittedCustomCursors.TryPeek(out var head) && !CursorHandleManager.IsOwned(head.Handle))
+                            {
+                                _emittedCustomCursors.TryDequeue(out _);
+                            }
+                            _emittedCustomCursors.Enqueue((cursor, cursorHandle));
+                            while (_emittedCustomCursors.Count > MaxEmittedCursors && _emittedCustomCursors.TryDequeue(out var excess))
+                            {
+                                CursorHandleManager.DisposeIfOwned(excess.Cursor);
+                            }
+                            return cursor;
+                        }
+                    }
+                    finally
+                    {
+                        if (iconInfo.hbmColor != IntPtr.Zero) Win32.DeleteObject(iconInfo.hbmColor);
+                        if (iconInfo.hbmMask != IntPtr.Zero) Win32.DeleteObject(iconInfo.hbmMask);
+                    }
+                }
+            }
+            finally
+            {
                 Win32.DestroyIcon(iconHandle);
-                if (iconInfo.hbmColor != IntPtr.Zero) Win32.DeleteObject(iconInfo.hbmColor);
-                if (iconInfo.hbmMask != IntPtr.Zero) Win32.DeleteObject(iconInfo.hbmMask);
-                if (cursorHandle != IntPtr.Zero) return new Cursor(cursorHandle);
             }
         }
         catch { }
@@ -939,66 +1641,142 @@ internal sealed class ViewerSession : IDisposable
         };
     }
 
-    private async Task PingLoopAsync()
+    private async Task PingLoopAsync(SecureChannel channel, CancellationToken connCt)
     {
-        var ct = _cts.Token;
-        int tick = 0;
-        while (!ct.IsCancellationRequested && _channel != null)
+        int stepMs = Math.Clamp(Math.Min(500, Math.Max(25, PingIntervalMs / 4)), 25, 500);
+        long lastTelemetrySentTicks = Stopwatch.GetTimestamp();
+        long lastPingSentTicks = lastTelemetrySentTicks;
+
+        while (!connCt.IsCancellationRequested && ReferenceEquals(Volatile.Read(ref _channel), channel))
         {
             try
             {
-                await Task.Delay(500, ct).ConfigureAwait(false);
-                tick++;
+                await Task.Delay(stepMs, connCt).ConfigureAwait(false);
 
-                var vt = CollectViewerTelemetrySnapshot();
-                await _channel.SendAsync(MessageCodec.ViewerTelemetry(vt), highPriority: true, ct).ConfigureAwait(false);
-
-                if (tick % 4 == 0)
+                double inactiveMs = Stopwatch.GetElapsedTime(Interlocked.Read(ref _lastInboundActivityTicks)).TotalMilliseconds;
+                if (inactiveMs >= PongTimeoutMs && !(_pathMonitor?.IsRecovering ?? false))
                 {
-                    var w = new PacketWriter((byte)ViewerMsg.Ping, 16).I64(Stopwatch.GetTimestamp());
-                    await _channel.SendAsync(w.ToArray(), highPriority: true, ct).ConfigureAwait(false);
+                    Log.Warn($"[ViewerSession] Ping/Pong 逾時無回應 ({inactiveMs:F0}ms >= {PongTimeoutMs}ms)");
+                    TriggerConnectionLoss($"連線逾時：超過 {PongTimeoutMs}ms 未收到主機回應", channel);
+                    break;
+                }
+
+                if (Stopwatch.GetElapsedTime(lastTelemetrySentTicks).TotalMilliseconds >= 500)
+                {
+                    lastTelemetrySentTicks = Stopwatch.GetTimestamp();
+                    var vt = CollectViewerTelemetrySnapshot();
+                    var (owner, len) = MessageCodec.ViewerTelemetryRent(vt);
+                    await channel.SendAsync(owner, len, highPriority: true, connCt).ConfigureAwait(false);
+                }
+
+                if (Stopwatch.GetElapsedTime(lastPingSentTicks).TotalMilliseconds >= PingIntervalMs)
+                {
+                    lastPingSentTicks = Stopwatch.GetTimestamp();
+                    var w = PacketWriter.Rent((byte)ViewerMsg.Ping, 16).I64(lastPingSentTicks);
+                    var owner = w.DetachOwner(out int len);
+                    await channel.SendAsync(owner, len, highPriority: true, connCt).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException) { break; }
-            catch { }
+            catch (Exception ex)
+            {
+                if (!connCt.IsCancellationRequested && !_sessionCts.IsCancellationRequested && !_peerClosedCleanly)
+                {
+                    TriggerConnectionLoss($"心跳傳送失敗: {ex.Message}", channel);
+                }
+                break;
+            }
         }
+    }
+
+    public void SendCodecCapabilities(ProtocolCapabilities caps)
+    {
+        var ch = _channel;
+        if (ch == null) return;
+        var (owner, len) = MessageCodec.CodecCapabilitiesRent(caps);
+        _ = ch.TrySendAsync(owner, len, highPriority: true);
     }
 
     public void SelectMonitor(string deviceName)
     {
         SelectedMonitor = deviceName;
-        _channel?.TrySendAsync(new PacketWriter((byte)ViewerMsg.SelectMonitor).Str(deviceName).ToArray(), highPriority: true);
+        var ch = _channel;
+        if (ch == null) return;
+        var w = PacketWriter.Rent((byte)ViewerMsg.SelectMonitor, 64).Str(deviceName);
+        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
     }
 
-    public void SendMouseMove(int x, int y) =>
-        _channel?.TrySendAsync(new PacketWriter((byte)ViewerMsg.MouseMove, 16).I32(x).I32(y).ToArray(), highPriority: true);
+    public void SendMouseMove(int x, int y)
+    {
+        var ch = _channel;
+        if (ch == null) return;
+        var w = PacketWriter.Rent((byte)ViewerMsg.MouseMove, 16).I32(x).I32(y);
+        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+    }
 
-    public void SendMouseButton(MouseButtonId btn, bool down, int x, int y) =>
-        _channel?.TrySendAsync(new PacketWriter((byte)ViewerMsg.MouseButton, 16)
-            .U8((byte)btn).Bool(down).I32(x).I32(y).ToArray(), highPriority: true);
+    public void SendMouseButton(MouseButtonId btn, bool down, int x, int y)
+    {
+        var ch = _channel;
+        if (ch == null) return;
+        var w = PacketWriter.Rent((byte)ViewerMsg.MouseButton, 16).U8((byte)btn).Bool(down).I32(x).I32(y);
+        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+    }
 
-    public void SendMouseWheel(int delta, bool horizontal, int x, int y) =>
-        _channel?.TrySendAsync(new PacketWriter((byte)ViewerMsg.MouseWheel, 16)
-            .I32(delta).Bool(horizontal).I32(x).I32(y).ToArray(), highPriority: true);
+    public void SendMouseWheel(int delta, bool horizontal, int x, int y)
+    {
+        var ch = _channel;
+        if (ch == null) return;
+        var w = PacketWriter.Rent((byte)ViewerMsg.MouseWheel, 16).I32(delta).Bool(horizontal).I32(x).I32(y);
+        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+    }
 
-    public void SendKey(ushort vk, ushort scan, KeyFlags flags) =>
-        _channel?.TrySendAsync(new PacketWriter((byte)ViewerMsg.Key, 16)
-            .U16(vk).U16(scan).U8((byte)flags).ToArray(), highPriority: true);
+    public void SendKey(ushort vk, ushort scan, KeyFlags flags)
+    {
+        var ch = _channel;
+        if (ch == null) return;
+        var w = PacketWriter.Rent((byte)ViewerMsg.Key, 16).U16(vk).U16(scan).U8((byte)flags);
+        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+    }
 
-    public void SendText(string text) =>
-        _channel?.TrySendAsync(new PacketWriter((byte)ViewerMsg.Text).Str(text).ToArray(), highPriority: true);
+    public void SendText(string text)
+    {
+        var ch = _channel;
+        if (ch == null) return;
+        var w = PacketWriter.Rent((byte)ViewerMsg.Text, 16 + (text?.Length ?? 0) * 3).Str(text);
+        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+    }
 
-    public void SendImeSet(ImeState state) =>
-        _channel?.TrySendAsync(MessageCodec.Ime((byte)ViewerMsg.ImeSet, state), highPriority: true);
+    public void SendImeSet(ImeState state)
+    {
+        var ch = _channel;
+        if (ch == null) return;
+        var (owner, len) = MessageCodec.ImeRent((byte)ViewerMsg.ImeSet, state);
+        _ = ch.TrySendAsync(owner, len, highPriority: true);
+    }
 
-    public void SendImeMode(ImeSyncMode mode) =>
-        _channel?.TrySendAsync(new PacketWriter((byte)ViewerMsg.ImeMode, 2).U8((byte)mode).ToArray(), highPriority: true);
+    public void SendImeMode(ImeSyncMode mode)
+    {
+        var ch = _channel;
+        if (ch == null) return;
+        var w = PacketWriter.Rent((byte)ViewerMsg.ImeMode, 4).U8((byte)mode);
+        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+    }
 
-    public void SendLockKeys(byte state) =>
-        _channel?.TrySendAsync(new PacketWriter((byte)ViewerMsg.LockKeys, 2).U8(state).ToArray(), highPriority: true);
+    public void SendLockKeys(byte state)
+    {
+        var ch = _channel;
+        if (ch == null) return;
+        var w = PacketWriter.Rent((byte)ViewerMsg.LockKeys, 4).U8(state);
+        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+    }
 
-    public void SendSpecial(SpecialAction action) =>
-        _channel?.TrySendAsync(new PacketWriter((byte)ViewerMsg.Special, 2).U8((byte)action).ToArray(), highPriority: true);
+    public void SendSpecial(SpecialAction action)
+    {
+        var ch = _channel;
+        if (ch == null) return;
+        var w = PacketWriter.Rent((byte)ViewerMsg.Special, 4).U8((byte)action);
+        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+    }
 
     public void SetResolutionMode(ResolutionMode mode) =>
         SendVideoSettings(CurrentQuality, CurrentMaxFps, CurrentLossless, mode);
@@ -1021,32 +1799,50 @@ internal sealed class ViewerSession : IDisposable
         _pendingMode = mode;
         _pendingModeSetAtMs = Environment.TickCount64;
         LastSentVideoSettingsForTest = (quality, maxFps, lossless, mode);
-        _channel?.TrySendAsync(new PacketWriter((byte)ViewerMsg.VideoSettings, 5)
-            .U8((byte)quality).U8((byte)maxFps).Bool(lossless).U8((byte)mode).ToArray(), highPriority: true);
+        var ch = _channel;
+        if (ch == null) return;
+        var w = PacketWriter.Rent((byte)ViewerMsg.VideoSettings, 8)
+            .U8((byte)quality).U8((byte)maxFps).Bool(lossless).U8((byte)mode);
+        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
     }
 
-    public void SendStreamConfigAck(uint configVersion, int streamWidth, int streamHeight) =>
-        _channel?.TrySendAsync(MessageCodec.StreamConfigAck(configVersion, streamWidth, streamHeight), highPriority: true);
+    public void SendStreamConfigAck(uint configVersion, int streamWidth, int streamHeight)
+    {
+        var ch = _channel;
+        if (ch == null) return;
+        var (owner, len) = MessageCodec.StreamConfigAckRent(configVersion, streamWidth, streamHeight);
+        _ = ch.TrySendAsync(owner, len, highPriority: true);
+    }
 
-    public void SendClipboard(string text) =>
-        _channel?.TrySendAsync(new PacketWriter((byte)ViewerMsg.Clipboard).Str(text).ToArray(), highPriority: true);
+    public void SendClipboard(string text)
+    {
+        var ch = _channel;
+        if (ch == null) return;
+        var w = PacketWriter.Rent((byte)ViewerMsg.Clipboard, 16 + (text?.Length ?? 0) * 3).Str(text);
+        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+    }
 
     public void SendFrameAck(uint frameSeq)
     {
         Interlocked.Increment(ref _frameAckCount);
         LastAckedFrameSeqForTest = frameSeq;
         LastFrameAckSentTicks = DateTime.UtcNow.Ticks;
-        byte[] pkt = SupportsFrameSeqAck
-            ? MessageCodec.FrameAck(frameSeq)
-            : MessageCodec.LegacyFrameAck();
-        _channel?.TrySendAsync(pkt, highPriority: true);
+        var ch = _channel;
+        if (ch == null) return;
+        var (owner, len) = SupportsFrameSeqAck
+            ? MessageCodec.FrameAckRent(frameSeq)
+            : MessageCodec.LegacyFrameAckRent();
+        _ = ch.TrySendAsync(owner, len, highPriority: true);
     }
 
     public void RequestKeyframe()
     {
         Interlocked.Increment(ref _keyframeRequestCount);
         LastKeyframeRequestedTicks = DateTime.UtcNow.Ticks;
-        _channel?.TrySendAsync(new PacketWriter((byte)ViewerMsg.RequestKeyframe, 1).ToArray(), highPriority: true);
+        var ch = _channel;
+        if (ch == null) return;
+        var w = PacketWriter.Rent((byte)ViewerMsg.RequestKeyframe, 4);
+        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
     }
 
     public void SendDisconnect()
@@ -1055,30 +1851,50 @@ internal sealed class ViewerSession : IDisposable
         _pathMonitor?.NotifyPeerClosedNormally("Viewer initiated disconnect");
         try
         {
-            if (_channel != null && !_disposed)
+            var ch = Volatile.Read(ref _channel);
+            if (ch != null && Volatile.Read(ref _disposed) == 0)
             {
                 var pkt = new PacketWriter((byte)ViewerMsg.Disconnect, 1).ToArray();
-                _channel.SendSync(pkt, timeoutMs: 300);
+                ch.SendSync(pkt, timeoutMs: 300);
             }
         }
         catch { }
         finally
         {
-            EndActiveSignalingSessionBestEffort();
-            try { _tcp?.Client?.Shutdown(SocketShutdown.Both); } catch { }
-            _cts.Cancel();
+            EndActiveSignalingSessionInBackground();
+            try { _tcp?.Client?.Shutdown(SocketShutdown.Send); } catch { }
+            try { _sessionCts.Cancel(); } catch { }
+            try { _connCts.Cancel(); } catch { }
         }
     }
 
-    private void EndActiveSignalingSessionBestEffort()
+    private void EndActiveSignalingSessionInBackground()
+    {
+        string? sid = Interlocked.Exchange(ref _activeSignalingSessionId, null);
+        if (sid != null && _signalingClient != null)
+        {
+            var client = _signalingClient;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    using var endCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1000));
+                    await client.EndSessionAsync(sid, endCts.Token).ConfigureAwait(false);
+                }
+                catch { }
+            });
+        }
+    }
+
+    private async Task EndActiveSignalingSessionAsync(int timeoutMs = 500)
     {
         string? sid = Interlocked.Exchange(ref _activeSignalingSessionId, null);
         if (sid != null && _signalingClient != null)
         {
             try
             {
-                using var endCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(350));
-                _signalingClient.EndSessionAsync(sid, endCts.Token).GetAwaiter().GetResult();
+                using var endCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(timeoutMs));
+                await _signalingClient.EndSessionAsync(sid, endCts.Token).ConfigureAwait(false);
             }
             catch { }
         }
@@ -1116,22 +1932,50 @@ internal sealed class ViewerSession : IDisposable
         Log.Info($"[ViewerTelemetry] {telemetry.FormatLogSummary()}");
     }
 
+    private void DisposeEmittedCursors()
+    {
+        while (_emittedCustomCursors.TryDequeue(out var entry))
+        {
+            CursorHandleManager.DisposeIfOwned(entry.Cursor);
+        }
+    }
+
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _peerClosedCleanly = true;
         _pathMonitor?.NotifyPeerClosedNormally("ViewerSession disposed");
-        EndActiveSignalingSessionBestEffort();
-        _cts.Cancel();
-        _pathMonitor?.Dispose();
-        _pathContext?.Dispose();
-        try { _tcp?.Client?.Shutdown(SocketShutdown.Both); } catch { }
-        _channel?.Dispose();
-        _underlyingStream?.Dispose();
-        _tcp?.Dispose();
-        _decoder.Dispose();
-        if (_ownsIdentity) _identity.Dispose();
+        try { _sessionCts.Cancel(); } catch { }
+        try { _connCts.Cancel(); } catch { }
+        EndActiveSignalingSessionInBackground();
+        CleanupActiveTransport();
+        DisposeEmittedCursors();
+        try { Volatile.Read(ref _decoder).Dispose(); } catch { }
+        try { _connCts.Dispose(); } catch { }
+        try { _sessionCts.Dispose(); } catch { }
+        if (_ownsIdentity)
+        {
+            try { _identity.Dispose(); } catch { }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _peerClosedCleanly = true;
+        _pathMonitor?.NotifyPeerClosedNormally("ViewerSession disposed");
+        try { _sessionCts.Cancel(); } catch { }
+        try { _connCts.Cancel(); } catch { }
+        await EndActiveSignalingSessionAsync(timeoutMs: 500).ConfigureAwait(false);
+        CleanupActiveTransport();
+        DisposeEmittedCursors();
+        try { Volatile.Read(ref _decoder).Dispose(); } catch { }
+        try { _connCts.Dispose(); } catch { }
+        try { _sessionCts.Dispose(); } catch { }
+        if (_ownsIdentity)
+        {
+            try { _identity.Dispose(); } catch { }
+        }
     }
 }
 

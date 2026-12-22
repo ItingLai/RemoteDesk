@@ -54,9 +54,7 @@ public static class AppBranding
                     Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app.ico"),
                     Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Resources", "app.ico"),
                     Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "app.ico"),
-                    Path.Combine(AppConfig.DataDirectory, "app.ico"),
-                    @"C:\Users\User\Desktop\研究專案\RemoteDesk\src\RemoteDesk\app.ico",
-                    @"C:\Users\User\Desktop\研究專案\RemoteDesk\publish\app.ico"
+                    Path.Combine(AppConfig.DataDirectory, "app.ico")
                 };
 
                 foreach (var path in candidatePaths)
@@ -119,9 +117,7 @@ public static class AppBranding
                 {
                     Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Resources", "logo.png"),
                     Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "logo_transparent.png"),
-                    Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "Resources", "logo.png"),
-                    @"C:\Users\User\Desktop\研究專案\remote\src\RemoteDesk\Resources\logo.png",
-                    @"C:\Users\User\Desktop\研究專案\remote\logo_transparent.png"
+                    Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "Resources", "logo.png")
                 };
 
                 foreach (var path in candidatePaths)
@@ -353,11 +349,6 @@ $notifier.Show($toast)
             {
                 string fallbackPath = Path.Combine(AppConfig.DataDirectory, "app.ico");
                 if (File.Exists(fallbackPath)) icoPath = fallbackPath;
-                else
-                {
-                    string repoPath = @"C:\Users\User\Desktop\研究專案\RemoteDesk\publish\app.ico";
-                    if (File.Exists(repoPath)) icoPath = repoPath;
-                }
             }
 
             string iconLocation = File.Exists(icoPath) ? icoPath : exePath;

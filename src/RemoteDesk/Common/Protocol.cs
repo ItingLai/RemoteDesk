@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Text;
 
@@ -31,6 +32,7 @@ internal enum HostMsg : byte
     Disconnect = 0x0B,
     StreamConfig = 0x0C,
     StreamTelemetry = 0x0D,
+    VideoCodecFrame = 0x0E,
 }
 
 /// <summary>檢視端 → 主機訊息。</summary>
@@ -55,6 +57,7 @@ internal enum ViewerMsg : byte
     Disconnect = 0x51,
     StreamConfigAck = 0x52,
     ViewerTelemetry = 0x53,
+    CodecCapabilities = 0x54,
 }
 
 internal enum MouseButtonId : byte { Left = 0, Right = 1, Middle = 2, X1 = 3, X2 = 4 }
@@ -79,6 +82,11 @@ internal enum ProtocolCapabilities : uint
 {
     None = 0,
     FrameSeqAck = 1 << 0,
+    DualLaneControl = 1 << 1,
+    SackArq = 1 << 2,
+    VideoH264 = 1 << 3,
+    VideoHevc = 1 << 4,
+    TileLz4 = 1 << 5,
 }
 
 /// <summary>HostSession 執行期採用的 FrameAck 模式（握手時決定，互不混合）。</summary>
@@ -99,7 +107,22 @@ internal enum FrameAckRejectReason : byte
     UnknownFrameAck = 5,
 }
 
-internal enum TileEncoding : byte { Jpeg = 0, Deflate = 1, JpegDownscaled2x = 2 }
+internal enum TileEncoding : byte { Jpeg = 0, Deflate = 1, JpegDownscaled2x = 2, Lz4 = 3 }
+
+internal enum VideoCodecKind : byte
+{
+    H264 = 1,
+    Hevc = 2,
+}
+
+[Flags]
+internal enum VideoCodecFrameFlags : byte
+{
+    None = 0,
+    KeyFrame = 1 << 0,
+    ConfigChanged = 1 << 1,
+    HasStreamConfigVersion = 1 << 7,
+}
 
 /// <summary>位移矩形（Move Rectangle）：來源點平移至目的地矩形。</summary>
 internal readonly record struct MoveRectangle(System.Drawing.Point SourcePoint, System.Drawing.Rectangle DestinationRect);
@@ -118,33 +141,59 @@ internal sealed record MonitorInfo(string DeviceName, string FriendlyName, int N
     public string Label => $"螢幕 {Number}{(Primary ? " (主)" : "")}";
 }
 
-/// <summary>簡易二進位封包寫入器。</summary>
-internal sealed class PacketWriter
+/// <summary>簡易二進位封包寫入器（支援 ArrayPool 零配置租借與零拷貝移交）。</summary>
+internal sealed class PacketWriter : IDisposable
 {
     private byte[] _buf;
     private int _pos;
+    private bool _pooled;
+    private bool _disposed;
 
     public PacketWriter(byte type, int capacity = 256)
     {
-        _buf = new byte[capacity];
+        _buf = new byte[Math.Max(1, capacity)];
         _buf[_pos++] = type;
+        _pooled = false;
     }
 
-    public static PacketWriter Raw(int capacity = 256) => new(capacity);
+    public static PacketWriter Raw(int capacity = 256) => new(Math.Max(1, capacity), pooled: false);
 
-    private PacketWriter(int capacity)
+    public static PacketWriter Rent(byte type, int capacity = 256)
     {
-        _buf = new byte[capacity];
+        var w = new PacketWriter(Math.Max(1, capacity), pooled: true);
+        w._buf[w._pos++] = type;
+        return w;
+    }
+
+    public static PacketWriter RentRaw(int capacity = 256) => new(Math.Max(1, capacity), pooled: true);
+
+    private PacketWriter(int capacity, bool pooled)
+    {
+        _pooled = pooled;
+        _buf = pooled ? ArrayPool<byte>.Shared.Rent(capacity) : new byte[capacity];
     }
 
     public int Length => _pos;
+    public ReadOnlyMemory<byte> WrittenMemory => _buf.AsMemory(0, _pos);
+    public ReadOnlySpan<byte> WrittenSpan => _buf.AsSpan(0, _pos);
 
     private void Ensure(int n)
     {
         if (_pos + n <= _buf.Length) return;
-        var nb = new byte[Math.Max(_buf.Length * 2, _pos + n)];
-        Buffer.BlockCopy(_buf, 0, nb, 0, _pos);
-        _buf = nb;
+        int newSize = Math.Max(_buf.Length * 2, _pos + n);
+        if (_pooled)
+        {
+            var nb = ArrayPool<byte>.Shared.Rent(newSize);
+            Buffer.BlockCopy(_buf, 0, nb, 0, _pos);
+            ArrayPool<byte>.Shared.Return(_buf);
+            _buf = nb;
+        }
+        else
+        {
+            var nb = new byte[newSize];
+            Buffer.BlockCopy(_buf, 0, nb, 0, _pos);
+            _buf = nb;
+        }
     }
 
     public PacketWriter U8(byte v) { Ensure(1); _buf[_pos++] = v; return this; }
@@ -174,12 +223,73 @@ internal sealed class PacketWriter
 
     public PacketWriter Str(string? s)
     {
-        var bytes = Encoding.UTF8.GetBytes(s ?? "");
-        return Bytes(bytes);
+        if (string.IsNullOrEmpty(s))
+        {
+            I32(0);
+            return this;
+        }
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(s.Length);
+        Ensure(4 + maxBytes);
+        int written = Encoding.UTF8.GetBytes(s.AsSpan(), _buf.AsSpan(_pos + 4));
+        BinaryPrimitives.WriteInt32LittleEndian(_buf.AsSpan(_pos), written);
+        _pos += 4 + written;
+        return this;
     }
 
     public byte[] ToArray() => _buf.AsSpan(0, _pos).ToArray();
     public ReadOnlyMemory<byte> Memory => _buf.AsMemory(0, _pos);
+
+    /// <summary>轉移底層緩衝區所有權給 IMemoryOwner&lt;byte&gt;（供 SecureChannel 零拷貝發送並歸還 ArrayPool）。</summary>
+    internal IMemoryOwner<byte> DetachOwner(out int length)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        length = _pos;
+        byte[] ownedBuf = _buf;
+        bool wasPooled = _pooled;
+        _buf = Array.Empty<byte>();
+        _pos = 0;
+        _pooled = false;
+        _disposed = true;
+        return new PooledBufferOwner(ownedBuf, length, wasPooled);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_pooled && _buf.Length > 0)
+        {
+            ArrayPool<byte>.Shared.Return(_buf);
+        }
+        _buf = Array.Empty<byte>();
+        _pos = 0;
+        _pooled = false;
+    }
+
+    private sealed class PooledBufferOwner : IMemoryOwner<byte>
+    {
+        private byte[]? _array;
+        private readonly int _length;
+        private readonly bool _pooled;
+
+        public PooledBufferOwner(byte[] array, int length, bool pooled)
+        {
+            _array = array;
+            _length = length;
+            _pooled = pooled;
+        }
+
+        public Memory<byte> Memory => (_array ?? throw new ObjectDisposedException(nameof(PooledBufferOwner))).AsMemory(0, _length);
+
+        public void Dispose()
+        {
+            var arr = Interlocked.Exchange(ref _array, null);
+            if (arr != null && _pooled && arr.Length > 0)
+            {
+                ArrayPool<byte>.Shared.Return(arr);
+            }
+        }
+    }
 }
 
 /// <summary>簡易二進位封包讀取器。</summary>
@@ -462,5 +572,151 @@ internal static class MessageCodec
             v.IsIdle = r.Bool();
         }
         return v;
+    }
+
+    public static byte[] CodecCapabilities(ProtocolCapabilities caps) =>
+        new PacketWriter((byte)ViewerMsg.CodecCapabilities, 8).U32((uint)caps).ToArray();
+
+    public static (IMemoryOwner<byte> Owner, int Length) CodecCapabilitiesRent(ProtocolCapabilities caps)
+    {
+        var w = PacketWriter.Rent((byte)ViewerMsg.CodecCapabilities, 8).U32((uint)caps);
+        return (w.DetachOwner(out int len), len);
+    }
+
+    public static ProtocolCapabilities ReadCodecCapabilities(ref PacketReader r) =>
+        (ProtocolCapabilities)r.U32();
+
+    public static (IMemoryOwner<byte> Owner, int Length) MonitorListRent(IReadOnlyList<MonitorInfo> monitors, string selected)
+    {
+        var w = PacketWriter.Rent((byte)HostMsg.MonitorList, 128 + monitors.Count * 64);
+        w.Str(selected).U16((ushort)monitors.Count);
+        foreach (var m in monitors)
+            w.Str(m.DeviceName).Str(m.FriendlyName).I32(m.Number).I32(m.X).I32(m.Y).I32(m.Width).I32(m.Height).Bool(m.Primary).I32(m.Dpi);
+        return (w.DetachOwner(out int len), len);
+    }
+
+    public static (IMemoryOwner<byte> Owner, int Length) ImeRent(byte type, ImeState s)
+    {
+        var w = PacketWriter.Rent(type, 16).I64(s.KeyboardLayout).Bool(s.Open).I32(s.Conversion);
+        return (w.DetachOwner(out int len), len);
+    }
+
+    public static (IMemoryOwner<byte> Owner, int Length) WallpaperRent(ReadOnlySpan<byte> jpeg)
+    {
+        var w = PacketWriter.Rent((byte)HostMsg.Wallpaper, jpeg.Length + 8).Bytes(jpeg);
+        return (w.DetachOwner(out int len), len);
+    }
+
+    public static (IMemoryOwner<byte> Owner, int Length) StreamConfigRent(
+        uint configVersion,
+        int originalWidth,
+        int originalHeight,
+        int streamWidth,
+        int streamHeight,
+        ResolutionLevel level,
+        ResolutionMode mode,
+        string? reason)
+    {
+        var w = PacketWriter.Rent((byte)HostMsg.StreamConfig, 64)
+            .U32(configVersion)
+            .I32(originalWidth)
+            .I32(originalHeight)
+            .I32(streamWidth)
+            .I32(streamHeight)
+            .U8((byte)level)
+            .U8((byte)mode)
+            .Str(reason);
+        return (w.DetachOwner(out int len), len);
+    }
+
+    public static (IMemoryOwner<byte> Owner, int Length) StreamConfigAckRent(uint configVersion, int streamWidth, int streamHeight)
+    {
+        var w = PacketWriter.Rent((byte)ViewerMsg.StreamConfigAck, 16)
+            .U32(configVersion)
+            .I32(streamWidth)
+            .I32(streamHeight);
+        return (w.DetachOwner(out int len), len);
+    }
+
+    public static (IMemoryOwner<byte> Owner, int Length) LegacyFrameAckRent()
+    {
+        var w = PacketWriter.Rent((byte)ViewerMsg.FrameAck, 4);
+        return (w.DetachOwner(out int len), len);
+    }
+
+    public static (IMemoryOwner<byte> Owner, int Length) FrameAckRent(uint frameSeq)
+    {
+        var w = PacketWriter.Rent((byte)ViewerMsg.FrameAck, 8).U32(frameSeq);
+        return (w.DetachOwner(out int len), len);
+    }
+
+    public static (IMemoryOwner<byte> Owner, int Length) StreamTelemetryRent(HostStreamTelemetry t)
+    {
+        var w = PacketWriter.Rent((byte)HostMsg.StreamTelemetry, 320)
+            .U32(t.ConfigVersion)
+            .U8((byte)t.Mode)
+            .U8((byte)t.Level)
+            .I32(t.OriginalWidth)
+            .I32(t.OriginalHeight)
+            .I32(t.StreamWidth)
+            .I32(t.StreamHeight)
+            .I32(t.Quality)
+            .I32(t.TargetFps)
+            .F32(t.ActualSendFps)
+            .F32(t.ViewerRenderFps)
+            .I64(t.FrameDropCount)
+            .I32(t.SendQueuePending)
+            .F32(t.SendQueueWaitMs)
+            .F32(t.UdpRawLossRate)
+            .F32(t.RetransmissionRate)
+            .F32(t.ArqFinalSuccessRate)
+            .I32(t.InflightPackets)
+            .I32(t.MaxWindowSize)
+            .I32(t.RtoTimeoutCount)
+            .I32(t.FastRetransmitCount)
+            .F32(t.RttMs)
+            .F32(t.CurrentRtoMs)
+            .F32(t.EndToEndDelayMs)
+            .F32(t.AvgThroughputMbps)
+            .F32(t.PeakThroughputMbps)
+            .F32(t.EstimatedBandwidthMbps)
+            .I32(t.AverageFrameSizeBytes)
+            .F32(t.AvgEncodeDurationMs)
+            .F32(t.AvgDecodeDurationMs)
+            .F32(t.AvgRenderDurationMs)
+            .I32(t.DecodeFailureCount)
+            .Bool(t.CongestionWarning)
+            .Bool(t.IsUdpTransport)
+            .Str(t.LastSwitchReason)
+            .Str(t.TransportSummary)
+            .F32(t.SendQueueWaitLastMs)
+            .F32(t.SendQueueWaitMaxMs)
+            .F32(t.SendQueueWaitAvgMs)
+            .F32(t.SourceFrameRate)
+            .F32(t.CaptureFrameRate)
+            .F32(t.SendFrameRate)
+            .F32(t.RenderFrameRate)
+            .I32(t.TargetFrameRate)
+            .I32(t.TelemetryWindowMs)
+            .Bool(t.IsStreamIdle)
+            .F32(t.GoodputMbps)
+            .F32(t.WireThroughputMbps)
+            .I32(t.EffectiveMaxInflightFrames)
+            .Str(t.EndToEndDelayStages);
+        return (w.DetachOwner(out int len), len);
+    }
+
+    public static (IMemoryOwner<byte> Owner, int Length) ViewerTelemetryRent(ViewerTelemetrySnapshot v)
+    {
+        var w = PacketWriter.Rent((byte)ViewerMsg.ViewerTelemetry, 40)
+            .U32(v.ConfigVersion)
+            .F32(v.RenderFps)
+            .F32(v.AvgDecodeDurationMs)
+            .F32(v.AvgRenderDurationMs)
+            .F32(v.EndToEndDelayMs)
+            .I32(v.DecodeFailureCount)
+            .I32(v.TelemetryWindowMs)
+            .Bool(v.IsIdle);
+        return (w.DetachOwner(out int len), len);
     }
 }

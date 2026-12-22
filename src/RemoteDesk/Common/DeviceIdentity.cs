@@ -148,7 +148,9 @@ internal sealed class DeviceIdentity : IDisposable
             DeviceName = DeviceName,
             CreatedAt = DateTime.UtcNow
         };
-        File.WriteAllText(metaPath, JsonSerializer.Serialize(meta, AppConfig.JsonOptions));
+        var metaTmp = metaPath + ".tmp";
+        File.WriteAllText(metaTmp, JsonSerializer.Serialize(meta, AppConfig.JsonOptions));
+        File.Move(metaTmp, metaPath, overwrite: true);
 
         var pkcs8 = _ecdsa.ExportPkcs8PrivateKey();
         try
@@ -162,7 +164,9 @@ internal sealed class DeviceIdentity : IDisposable
             {
                 encKey = ProtectedData.Protect(pkcs8, null, DataProtectionScope.LocalMachine);
             }
-            File.WriteAllBytes(keyPath, encKey);
+            var keyTmp = keyPath + ".tmp";
+            File.WriteAllBytes(keyTmp, encKey);
+            File.Move(keyTmp, keyPath, overwrite: true);
         }
         finally
         {

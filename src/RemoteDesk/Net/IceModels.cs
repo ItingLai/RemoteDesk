@@ -175,6 +175,9 @@ public sealed class IceSignal
     [JsonPropertyName("recoveryEpoch")]
     public int RecoveryEpoch { get; set; }
 
+    [JsonPropertyName("iceAuth")]
+    public string? IceAuth { get; set; }
+
     public string ToJson() => JsonSerializer.Serialize(this);
 
     public static IceSignal? FromJson(string json)

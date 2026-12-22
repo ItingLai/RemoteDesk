@@ -23,3 +23,14 @@ test_run.log
 test.bat
 啟動-單機雙開測試.bat
 啟動-單機雙開測試.ps1
+
+## Secrets & Local Environment
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+secrets/
+node_modules/
+*.tsbuildinfo

@@ -76,6 +76,10 @@ internal sealed class TrustStore
     {
         matchedDevice = null;
         keyMismatch = false;
+        if (string.IsNullOrWhiteSpace(deviceId) || publicKeySpki == null || publicKeySpki.Length == 0)
+        {
+            return false;
+        }
 
         string targetKeyBase64 = Convert.ToBase64String(publicKeySpki);
 
@@ -113,6 +117,11 @@ internal sealed class TrustStore
     /// </summary>
     public void AddOrUpdate(string deviceId, string deviceName, byte[] publicKeySpki, bool autoAccept = true)
     {
+        if (string.IsNullOrWhiteSpace(deviceId) || publicKeySpki == null || publicKeySpki.Length == 0)
+        {
+            throw new ArgumentException("DeviceId and publicKeySpki must not be empty.");
+        }
+
         string keyBase64 = Convert.ToBase64String(publicKeySpki);
         string fingerprint = DeviceIdentity.ComputeFingerprint(publicKeySpki);
 

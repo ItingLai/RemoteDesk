@@ -16,7 +16,7 @@ namespace RemoteDesk.Net;
 /// - Lane 1 (TypeData 0x01 / TypeAck 0x02)：視訊資料通道，具備 64-bit SACK、BDP 動態視窗 (256..1024)、高精度步調與自適應降載。
 /// - 保留 byte[5] 嚴格作為 PathTag 實現 PathEpoch 舊路徑隔離。
 /// </summary>
-internal sealed class ReliableUdpStream : Stream, IDualLaneTransport
+internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioDatagramTransport
 {
     public const uint Magic = 0x5244534B; // ASCII "RDSK"
     public const int MaxPayloadSize = 1200; // < MTU 1400/1500，防止 IP 分片遺失
@@ -41,6 +41,12 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport
     public const byte TypeClose = 0x05;
     public const byte TypeControlData = 0x06;
     public const byte TypeControlAck = 0x07;
+    public const byte TypeAudioDatagram = 0x08;
+
+    private AudioDatagramHandler? _audioDatagramHandler;
+    private uint _nextAudioDatagramSeq;
+    private long _audioDatagramsSent;
+    private long _audioDatagramsReceived;
 
     private Socket _socket;
     private bool _ownsSocket;
@@ -1066,6 +1072,52 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport
         }
     }
 
+    public long AudioDatagramsSent => Interlocked.Read(ref _audioDatagramsSent);
+    public long AudioDatagramsReceived => Interlocked.Read(ref _audioDatagramsReceived);
+
+    public void SetAudioDatagramHandler(AudioDatagramHandler? handler)
+    {
+        Volatile.Write(ref _audioDatagramHandler, handler);
+    }
+
+    public bool TrySendAudioDatagram(ReadOnlySpan<byte> payload)
+    {
+        if (payload.IsEmpty || payload.Length > MaxPayloadSize || _disposed || _cts.IsCancellationRequested)
+            return false;
+        if (!TryEnterCaller()) return false;
+        try
+        {
+            int packetLen = HeaderSize + payload.Length;
+            byte[] pooledBuf = ArrayPool<byte>.Shared.Rent(packetLen);
+            try
+            {
+                uint seq = Interlocked.Increment(ref _nextAudioDatagramSeq);
+                var (activeSock, activeRemoteEp, pathTag) = GetActiveTransportWithTag();
+                WriteHeader(pooledBuf.AsSpan(0, HeaderSize), TypeAudioDatagram, pathTag, seq, 0, (ushort)payload.Length);
+                payload.CopyTo(pooledBuf.AsSpan(HeaderSize, payload.Length));
+                activeSock.SendTo(pooledBuf, 0, packetLen, SocketFlags.None, activeRemoteEp);
+                Interlocked.Increment(ref _audioDatagramsSent);
+                Interlocked.Add(ref _totalPayloadBytesSent, payload.Length);
+                Interlocked.Add(ref _totalWireBytesSent, packetLen + UdpIpOverheadBytes);
+                RecordSocketSendSuccess();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                RecordSocketSendError(ex);
+                return false;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(pooledBuf);
+            }
+        }
+        finally
+        {
+            ExitCaller();
+        }
+    }
+
     public bool TryWriteLane0Sync(ReadOnlySpan<byte> buffer, int timeoutMs = 500)
     {
         if (buffer.IsEmpty || !TryEnterCaller()) return false;
@@ -1897,6 +1949,21 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport
                             _videoLane.RecvChannel.Writer.TryComplete();
                             _ctrlLane.RecvChannel.Writer.TryComplete();
                             return;
+                        }
+
+                        case TypeAudioDatagram:
+                        {
+                            Interlocked.Increment(ref _audioDatagramsReceived);
+                            var handler = Volatile.Read(ref _audioDatagramHandler);
+                            if (handler != null && payloadLen > 0)
+                            {
+                                try
+                                {
+                                    handler(span.Slice(HeaderSize, payloadLen));
+                                }
+                                catch { }
+                            }
+                            break;
                         }
                     }
                 }

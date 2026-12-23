@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
+using RemoteDesk.Audio;
 using RemoteDesk.Common;
 using RemoteDesk.Native;
 using RemoteDesk.Net;
@@ -116,6 +117,8 @@ internal sealed class HostSession : IDisposable
         bool IsPendingConfigKeyframe,
         uint StreamConfigVersion);
 
+    private readonly record struct PendingAudioPacket(byte[] Buffer, int Length);
+
     private enum ImeWorkKind : byte { ApplyBound = 0, ResetMode = 1 }
     private readonly record struct ImeWorkItem(ImeWorkKind Kind, ImeState State);
 
@@ -172,6 +175,24 @@ internal sealed class HostSession : IDisposable
             SingleWriter = false,
             FullMode = BoundedChannelFullMode.DropOldest
         });
+    private readonly Channel<PendingAudioPacket> _audioSendChannel = Channel.CreateBounded<PendingAudioPacket>(
+        new BoundedChannelOptions(3)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.DropOldest
+        },
+        dropped => ArrayPool<byte>.Shared.Return(dropped.Buffer));
+
+    // 低延遲系統音訊擷取與 Opus 編碼狀態
+    private readonly object _audioStateLock = new();
+    private WasapiAudioCapturer? _audioCapturer;
+    private OpusAudioEncoder? _audioEncoder;
+    private bool _viewerAudioEnabled;
+    private int _audioTargetBitrateBps = AudioFormatSpec.DefaultBitrateBps;
+    private uint _nextAudioSeq;
+    private int _forceAudioResetFlag = 1;
+    private long _audioPacketsSent;
 
     private int _inflight;
     private readonly Dictionary<uint, InflightFrameEntry> _inflightFrames = new();
@@ -247,11 +268,17 @@ internal sealed class HostSession : IDisposable
     private long _imeGraceUntil;
     private string _lastCaret = "";
 
+    private readonly bool _peerSupportsAudioOpus;
+
     public string ViewerName { get; }
     public string ViewerId { get; }
     public string RemoteAddress { get; }
     public FrameAckMode AckMode { get; }
     public bool SupportsFrameSeqAck => AckMode == FrameAckMode.Sequence;
+    public bool SupportsAudioOpus => AllowAudio && _peerSupportsAudioOpus;
+    public bool AllowAudio { get; set; } = true;
+    internal bool EnableAudioCaptureHardware { get; set; } = true;
+    public long AudioPacketsSent => Interlocked.Read(ref _audioPacketsSent);
     public DateTime StartedAt { get; } = DateTime.Now;
     public string CaptureMethod { get; private set; } = "";
     public bool AllowDxgi { get; set; } = true;
@@ -272,6 +299,7 @@ internal sealed class HostSession : IDisposable
         AckMode = (hello.Capabilities & ProtocolCapabilities.FrameSeqAck) != 0
             ? FrameAckMode.Sequence
             : FrameAckMode.Legacy;
+        _peerSupportsAudioOpus = (hello.Capabilities & ProtocolCapabilities.AudioOpus) != 0;
         _peerCodecCapabilities = hello.Capabilities & (ProtocolCapabilities.VideoH264 | ProtocolCapabilities.VideoHevc | ProtocolCapabilities.TileLz4);
         _lastInboundActivityTicks = Stopwatch.GetTimestamp();
     }
@@ -307,6 +335,7 @@ internal sealed class HostSession : IDisposable
         var captureThread = new Thread(CaptureLoop) { IsBackground = true, Name = "RemoteDesk-Capture", Priority = ThreadPriority.AboveNormal };
         captureThread.Start();
         var videoSendTask = Task.Run(VideoSendLoopAsync);
+        var audioSendTask = Task.Run(AudioSendLoopAsync);
         var imeTask = Task.Run(ImeWorkerLoopAsync);
         var watchdogTask = Task.Run(InactivityWatchdogLoopAsync);
         try
@@ -325,13 +354,16 @@ internal sealed class HostSession : IDisposable
         {
             _sessionClosed = true;
             _cts.Cancel();
+            StopAndDisposeAudio();
             _videoSendChannel.Writer.TryComplete();
+            _audioSendChannel.Writer.TryComplete();
             _imeChannel.Writer.TryComplete();
             _ackEvent.Set();
             _videoSlotFreedEvent.Set();
             captureThread.Join(300);
-            try { await Task.WhenAll(videoSendTask, imeTask, watchdogTask).WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false); } catch { }
+            try { await Task.WhenAll(videoSendTask, audioSendTask, imeTask, watchdogTask).WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false); } catch { }
             DrainPendingVideoFrames();
+            DrainPendingAudioPackets();
             ClearInflightOnShutdown();
             _input.Post(_injector.ReleaseAll);
             _input.Dispose();
@@ -1035,6 +1067,7 @@ internal sealed class HostSession : IDisposable
                 ResetInflightTracking("PathRecoveryComplete");
                 _pathRecovering = false;
                 Interlocked.Exchange(ref _pathRecoveryCompletedFlag, 1);
+                Interlocked.Exchange(ref _forceAudioResetFlag, 1);
                 _keyframeRequested = true;
                 _ackEvent.Set();
                 _videoSlotFreedEvent.Set();
@@ -1204,6 +1237,12 @@ internal sealed class HostSession : IDisposable
                 var caps = MessageCodec.ReadCodecCapabilities(ref r);
                 _peerCodecCapabilities = caps;
                 _ackEvent.Set();
+                break;
+            }
+            case ViewerMsg.AudioControl:
+            {
+                var (enabled, targetBitrateBps) = MessageCodec.ReadAudioControl(ref r);
+                ApplyViewerAudioControl(enabled, targetBitrateBps);
                 break;
             }
             default:
@@ -2639,15 +2678,140 @@ internal sealed class HostSession : IDisposable
         }
     }
 
+    private void ApplyViewerAudioControl(bool enabled, int targetBitrateBps)
+    {
+        int clampedBps = AudioFormatSpec.ClampBitrateBps(targetBitrateBps);
+        lock (_audioStateLock)
+        {
+            _audioTargetBitrateBps = clampedBps;
+            _viewerAudioEnabled = enabled;
+
+            if (_sessionClosed || _cts.IsCancellationRequested || !AllowAudio || !SupportsAudioOpus || !enabled)
+            {
+                _audioCapturer?.Stop();
+                _audioEncoder?.ResetState();
+                return;
+            }
+
+            _audioEncoder ??= new OpusAudioEncoder(clampedBps);
+            _audioEncoder.SetBitrate(clampedBps);
+            Interlocked.Exchange(ref _forceAudioResetFlag, 1);
+
+            if (EnableAudioCaptureHardware)
+            {
+                _audioCapturer ??= new WasapiAudioCapturer(
+                    OnCapturedAudioPcmFrame,
+                    onDeviceRestarted: () => Interlocked.Exchange(ref _forceAudioResetFlag, 1));
+                _audioCapturer.Start();
+            }
+        }
+    }
+
+    internal void OnCapturedAudioPcmFrame(ReadOnlySpan<short> pcmInterleaved)
+    {
+        if (_sessionClosed || _cts.IsCancellationRequested || _pathRecovering || !AllowAudio || !SupportsAudioOpus)
+            return;
+
+        OpusAudioEncoder? encoder;
+        lock (_audioStateLock)
+        {
+            if (!_viewerAudioEnabled) return;
+            encoder = _audioEncoder;
+        }
+        if (encoder == null) return;
+
+        Span<byte> opusBuf = stackalloc byte[AudioFormatSpec.MaxOpusPacketBytes];
+        if (!encoder.TryEncodeFrame(pcmInterleaved, opusBuf, out int opusLen, out bool wokeFromSilence))
+            return;
+
+        var flags = AudioPacketFlags.HasFec;
+        if (wokeFromSilence || Interlocked.Exchange(ref _forceAudioResetFlag, 0) != 0)
+            flags |= AudioPacketFlags.ResetStream;
+
+        uint seq = Interlocked.Increment(ref _nextAudioSeq);
+        uint tsMs = (uint)_clock.ElapsedMilliseconds;
+        int packetLen = 13 + opusLen;
+        byte[] rented = ArrayPool<byte>.Shared.Rent(packetLen);
+        MessageCodec.WriteAudioPacket(rented.AsSpan(0, packetLen), seq, tsMs, flags, opusBuf[..opusLen]);
+
+        if (!_audioSendChannel.Writer.TryWrite(new PendingAudioPacket(rented, packetLen)))
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private async Task AudioSendLoopAsync()
+    {
+        var ct = _cts.Token;
+        try
+        {
+            while (await _audioSendChannel.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+            {
+                while (_audioSendChannel.Reader.TryRead(out var item))
+                {
+                    try
+                    {
+                        if (_sessionClosed || ct.IsCancellationRequested || _pathRecovering)
+                            continue;
+                        if (await _ch.TrySendAudioPacketAsync(item.Buffer.AsMemory(0, item.Length), ct).ConfigureAwait(false))
+                        {
+                            Interlocked.Increment(ref _audioPacketsSent);
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(item.Buffer);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            Log.Warn($"[HostSession] AudioSendLoop 結束: {ex.Message}");
+        }
+        finally
+        {
+            DrainPendingAudioPackets();
+        }
+    }
+
+    private void DrainPendingAudioPackets()
+    {
+        while (_audioSendChannel.Reader.TryRead(out var item))
+        {
+            ArrayPool<byte>.Shared.Return(item.Buffer);
+        }
+    }
+
+    private void StopAndDisposeAudio()
+    {
+        WasapiAudioCapturer? cap;
+        OpusAudioEncoder? enc;
+        lock (_audioStateLock)
+        {
+            _viewerAudioEnabled = false;
+            cap = _audioCapturer;
+            _audioCapturer = null;
+            enc = _audioEncoder;
+            _audioEncoder = null;
+        }
+        try { cap?.Dispose(); } catch { }
+        try { enc?.Dispose(); } catch { }
+    }
+
     public void Dispose()
     {
         _sessionClosed = true;
         _cts.Cancel();
+        StopAndDisposeAudio();
         _videoSendChannel.Writer.TryComplete();
+        _audioSendChannel.Writer.TryComplete();
         _imeChannel.Writer.TryComplete();
         _ackEvent.Set();
         _videoSlotFreedEvent.Set();
         DrainPendingVideoFrames();
+        DrainPendingAudioPackets();
         ClearInflightOnShutdown();
         _ch.Dispose();
     }

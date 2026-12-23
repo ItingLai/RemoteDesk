@@ -13,7 +13,7 @@ public static class InstallerEngine
 {
     public const string AppName = "RemoteDesk";
     public const string AppDisplayName = "RemoteDesk";
-    public const string AppVersion = "2.1.0";
+    public const string AppVersion = "2.2.0";
     public const string AppPublisher = "RemoteDesk Team";
 
     public static bool IsAdministrator()

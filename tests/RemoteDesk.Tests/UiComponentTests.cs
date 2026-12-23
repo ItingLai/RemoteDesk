@@ -1569,7 +1569,7 @@ public class UiComponentTests
         string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../.."));
         string ver = RemoteDesk.Installer.InstallerEngine.AppVersion;
 
-        Assert.Equal("2.1.0", ver);
+        Assert.Equal("2.2.0", ver);
         Assert.Matches(@"^\d+\.\d+\.\d+$", ver);
         Assert.Equal(ver, typeof(MainForm).Assembly.GetName().Version?.ToString(3));
         Assert.Equal(ver, typeof(RemoteDesk.Installer.InstallerEngine).Assembly.GetName().Version?.ToString(3));

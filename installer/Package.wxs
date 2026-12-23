@@ -3,7 +3,7 @@
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package Name="RemoteDesk"
            Manufacturer="RemoteDesk"
-           Version="2.1.0"
+           Version="2.2.0"
            UpgradeCode="E72B91F1-0C53-4E22-90D1-4E48FDADF544"
            Scope="perMachine"
            Language="1028"
@@ -78,6 +78,15 @@
       </Component>
       <Component Id="C_VorticeMath" Bitness="always64" Guid="D2A6874E-57E0-449F-A7CD-132717C2DF21">
         <File Source="publish/Vortice.Mathematics.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="C_Concentus" Bitness="always64" Guid="D2A6874E-57E0-449F-A7CD-132717C2DF25">
+        <File Source="publish/Concentus.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="C_NAudioCore" Bitness="always64" Guid="D2A6874E-57E0-449F-A7CD-132717C2DF26">
+        <File Source="publish/NAudio.Core.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="C_NAudioWasapi" Bitness="always64" Guid="D2A6874E-57E0-449F-A7CD-132717C2DF27">
+        <File Source="publish/NAudio.Wasapi.dll" KeyPath="yes" />
       </Component>
       <Component Id="C_AppIco" Bitness="always64" Guid="D2A6874E-57E0-449F-A7CD-132717C2DF24">
         <File Id="AppIcoFile" Source="publish/app.ico" KeyPath="yes" />

@@ -92,12 +92,13 @@ internal sealed class SignalingClient : IDisposable
     private readonly ConcurrentDictionary<string, long> _sessionSeqs = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _sessionTokens = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _sessionIceAuthKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTime> _sessionExpiresAtUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _authLock = new(1, 1);
 
     private readonly SemaphoreSlim _incomingWakeSignal = new(0, int.MaxValue);
     private readonly ConcurrentQueue<IncomingSessionInfo> _wsIncomingSessions = new();
     private readonly ConcurrentDictionary<string, ConcurrentQueue<SignalingMessageInfo>> _wsSignalQueues = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, bool> _wsEndedSessions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (string Reason, string? Message)> _wsEndedSessions = new(StringComparer.OrdinalIgnoreCase);
 
     private Task? _heartbeatTask;
     private Task? _wsTask;
@@ -118,7 +119,7 @@ internal sealed class SignalingClient : IDisposable
     public string CurrentClientVersion =>
         !string.IsNullOrWhiteSpace(ClientVersionOverrideForTest)
             ? ClientVersionOverrideForTest!
-            : (typeof(SignalingClient).Assembly.GetName().Version?.ToString(3) ?? "2.1.0");
+            : (typeof(SignalingClient).Assembly.GetName().Version?.ToString(3) ?? "2.2.0");
 
     public SignalingUpdateNotice? LastUpgradeNotice => Volatile.Read(ref _lastUpgradeNotice);
 
@@ -950,6 +951,10 @@ internal sealed class SignalingClient : IDisposable
                 {
                     _sessionIceAuthKeys[sessionId] = iceAuthKey;
                 }
+                if (doc.TryGetProperty("expiresAt", out var expProp) && expProp.TryGetDateTime(out var expDt))
+                {
+                    _sessionExpiresAtUtc[sessionId] = expDt.Kind == DateTimeKind.Utc ? expDt : expDt.ToUniversalTime();
+                }
 
                 return new CreateSessionResult(sessionId, sessionToken, iceAuthKey);
             }
@@ -978,6 +983,14 @@ internal sealed class SignalingClient : IDisposable
         catch
         {
             return false;
+        }
+        finally
+        {
+            if (!string.IsNullOrWhiteSpace(sessionId))
+            {
+                _sessionExpiresAtUtc.TryRemove(sessionId, out _);
+                _wsEndedSessions.TryRemove(sessionId, out _);
+            }
         }
     }
 
@@ -1173,6 +1186,12 @@ internal sealed class SignalingClient : IDisposable
         {
             _sessionIceAuthKeys[sess.SessionId] = sess.IceAuthKey;
         }
+        if (sess.ExpiresAt != default && sess.ExpiresAt != DateTime.MinValue)
+        {
+            _sessionExpiresAtUtc[sess.SessionId] = sess.ExpiresAt.Kind == DateTimeKind.Utc
+                ? sess.ExpiresAt
+                : sess.ExpiresAt.ToUniversalTime();
+        }
     }
 
     internal async Task WaitForIncomingSessionActivityAsync(TimeSpan timeout, CancellationToken ct)
@@ -1366,8 +1385,11 @@ internal sealed class SignalingClient : IDisposable
                 return new SignalingPostResult(false, SignalingCallStatus.UpgradeRequired, notice.Message);
             }
             var status = ClassifyHttpFailureStatus(resp.StatusCode, errBody);
-            Log.Warn($"發送訊號遭拒或失敗 (Session={sessionId}, Status={(int)resp.StatusCode}, Classified={status}): {errBody}");
-            return new SignalingPostResult(false, status, errBody);
+            string detail = status == SignalingCallStatus.SessionExpired
+                ? FormatSessionEndDetail(sessionId, string.IsNullOrWhiteSpace(errBody) ? $"HTTP {(int)resp.StatusCode}" : errBody, resp)
+                : errBody;
+            Log.Warn($"發送訊號遭拒或失敗 (Session={sessionId}, Status={(int)resp.StatusCode}, Classified={status}): {detail}");
+            return new SignalingPostResult(false, status, detail);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -1409,9 +1431,15 @@ internal sealed class SignalingClient : IDisposable
             }
         }
 
-        if (_wsEndedSessions.ContainsKey(sessionId))
+        if (_wsEndedSessions.TryGetValue(sessionId, out var wsEnd))
         {
-            return new SignalingPollResult(new(), SignalingCallStatus.SessionExpired, "WebSocket received session-ended");
+            string wsDetail = string.IsNullOrWhiteSpace(wsEnd.Message)
+                ? $"WebSocket received session-ended ({wsEnd.Reason})"
+                : $"WebSocket received session-ended ({wsEnd.Reason}) | Message={wsEnd.Message}";
+            return new SignalingPollResult(
+                new(),
+                SignalingCallStatus.SessionExpired,
+                wsDetail);
         }
 
         try
@@ -1430,7 +1458,10 @@ internal sealed class SignalingClient : IDisposable
                 string? activeVal = activeVals.FirstOrDefault();
                 if (string.Equals(activeVal, "false", StringComparison.OrdinalIgnoreCase))
                 {
-                    return new SignalingPollResult(new(), SignalingCallStatus.SessionExpired, "Server marked X-Session-Active=false");
+                    return new SignalingPollResult(
+                        new(),
+                        SignalingCallStatus.SessionExpired,
+                        FormatSessionEndDetail(sessionId, "Server marked X-Session-Active=false", resp));
                 }
             }
             if (resp.IsSuccessStatusCode)
@@ -1446,7 +1477,11 @@ internal sealed class SignalingClient : IDisposable
                 var notice = ParseUpgradeRequiredNotice(resp, errBody);
                 return new SignalingPollResult(new(), SignalingCallStatus.UpgradeRequired, notice.Message);
             }
-            return new SignalingPollResult(new(), ClassifyHttpFailureStatus(resp.StatusCode, errBody), errBody);
+            var pollStatus = ClassifyHttpFailureStatus(resp.StatusCode, errBody);
+            string pollDetail = pollStatus == SignalingCallStatus.SessionExpired
+                ? FormatSessionEndDetail(sessionId, string.IsNullOrWhiteSpace(errBody) ? $"HTTP {(int)resp.StatusCode}" : errBody, resp)
+                : errBody;
+            return new SignalingPollResult(new(), pollStatus, pollDetail);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -1511,7 +1546,11 @@ internal sealed class SignalingClient : IDisposable
                 var notice = ParseUpgradeRequiredNotice(resp, errBody);
                 return new SignalingAckResult(false, SignalingCallStatus.UpgradeRequired, notice.Message);
             }
-            return new SignalingAckResult(false, ClassifyHttpFailureStatus(resp.StatusCode, errBody), errBody);
+            var ackStatus = ClassifyHttpFailureStatus(resp.StatusCode, errBody);
+            string ackDetail = ackStatus == SignalingCallStatus.SessionExpired
+                ? FormatSessionEndDetail(sessionId, string.IsNullOrWhiteSpace(errBody) ? $"HTTP {(int)resp.StatusCode}" : errBody, resp)
+                : errBody;
+            return new SignalingAckResult(false, ackStatus, ackDetail);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -1523,6 +1562,87 @@ internal sealed class SignalingClient : IDisposable
             return new SignalingAckResult(false, SignalingCallStatus.TimedOutOrTransportError, ex.Message);
         }
     }
+
+    internal static bool IsServerPolicyDisconnectReason(string? reason)
+    {
+        if (string.IsNullOrWhiteSpace(reason)) return false;
+        return reason.Contains("PolicyLimitReached", StringComparison.OrdinalIgnoreCase) ||
+               reason.Contains("PolicyTerminated", StringComparison.OrdinalIgnoreCase) ||
+               reason.Contains("QuotaExceeded", StringComparison.OrdinalIgnoreCase) ||
+               reason.Contains("SubscriptionExpired", StringComparison.OrdinalIgnoreCase) ||
+               reason.Contains("ForceDisconnect", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal string? TryGetPolicyDisconnectMessage(string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId)) return null;
+        if (_wsEndedSessions.TryGetValue(sessionId, out var info) &&
+            IsServerPolicyDisconnectReason(info.Reason))
+        {
+            return string.IsNullOrWhiteSpace(info.Message)
+                ? "已達伺服器設定之單次連線時間上限，連線已自動結束"
+                : info.Message;
+        }
+        return null;
+    }
+
+    internal static string? TryExtractPolicyMessageFromDetail(string? detail)
+    {
+        if (string.IsNullOrWhiteSpace(detail)) return null;
+        int idx = detail.IndexOf("| Message=", StringComparison.Ordinal);
+        if (idx >= 0)
+        {
+            string msg = detail[(idx + "| Message=".Length)..].Trim();
+            if (!string.IsNullOrWhiteSpace(msg))
+                return msg;
+        }
+        if (IsServerPolicyDisconnectReason(detail))
+            return "已達伺服器設定之單次連線時間上限，連線已自動結束";
+        return null;
+    }
+
+    private string FormatSessionEndDetail(string sessionId, string baseDetail, HttpResponseMessage? resp = null)
+    {
+        if (resp != null && resp.Headers.TryGetValues("X-Session-End-Reason", out var reasonVals))
+        {
+            string? hdrReason = reasonVals.FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(hdrReason))
+            {
+                string trimmedReason = hdrReason.Trim();
+                string? hdrMessage = null;
+                if (resp.Headers.TryGetValues("X-Session-End-Message", out var msgVals))
+                {
+                    string? rawMsg = msgVals.FirstOrDefault();
+                    if (!string.IsNullOrWhiteSpace(rawMsg))
+                    {
+                        try { hdrMessage = Uri.UnescapeDataString(rawMsg.Trim()); }
+                        catch { hdrMessage = rawMsg.Trim(); }
+                    }
+                }
+                if (IsServerPolicyDisconnectReason(trimmedReason))
+                {
+                    _wsEndedSessions[sessionId] = (trimmedReason, hdrMessage);
+                }
+                return string.IsNullOrWhiteSpace(hdrMessage)
+                    ? $"{baseDetail} ({trimmedReason})"
+                    : $"{baseDetail} ({trimmedReason}) | Message={hdrMessage}";
+            }
+        }
+        if (_wsEndedSessions.TryGetValue(sessionId, out var wsEnd) && !string.IsNullOrWhiteSpace(wsEnd.Reason))
+        {
+            return string.IsNullOrWhiteSpace(wsEnd.Message)
+                ? $"{baseDetail} ({wsEnd.Reason})"
+                : $"{baseDetail} ({wsEnd.Reason}) | Message={wsEnd.Message}";
+        }
+        if (_sessionExpiresAtUtc.TryGetValue(sessionId, out var expUtc) &&
+            (DateTime.UtcNow + _estimatedServerClockOffset) >= expUtc.AddSeconds(-30))
+        {
+            return $"{baseDetail} (TTL Expired)";
+        }
+        return baseDetail;
+    }
+
+    internal void ProcessWsFrameForTest(string json) => HandleWsFrame(json);
 
     private static SignalingCallStatus ClassifyHttpFailureStatus(HttpStatusCode code, string? body)
     {
@@ -1719,9 +1839,12 @@ internal sealed class SignalingClient : IDisposable
             {
                 string sid = root.TryGetProperty("sessionId", out var sProp) ? sProp.GetString() ?? "" : "";
                 string reason = root.TryGetProperty("reason", out var rProp) ? rProp.GetString() ?? "Closed" : "Closed";
+                string? endMessage = root.TryGetProperty("message", out var mProp) ? mProp.GetString() : null;
                 if (!string.IsNullOrWhiteSpace(sid))
                 {
-                    _wsEndedSessions[sid] = true;
+                    _wsEndedSessions[sid] = (
+                        string.IsNullOrWhiteSpace(reason) ? "Closed" : reason.Trim(),
+                        string.IsNullOrWhiteSpace(endMessage) ? null : endMessage.Trim());
                     SessionEndedReceived?.Invoke(sid, reason);
                 }
             }

@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Channels;
+using RemoteDesk.Audio;
 using RemoteDesk.Common;
 using RemoteDesk.Native;
 using RemoteDesk.Net;
@@ -324,6 +325,17 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
     private int _keyframeRequestCount;
     private ResolutionMode? _pendingMode;
     private long _pendingModeSetAtMs;
+    private readonly object _audioPlayerLock = new();
+    private WasapiAudioPlayer? _audioPlayer;
+    private long _audioPacketsReceived;
+
+    public bool SupportsAudioOpus { get; private set; }
+    public bool AudioEnabled { get; private set; }
+    public int AudioBitrateKbps { get; private set; }
+    public int AudioVolumePercent { get; private set; }
+    public long AudioPacketsReceived => Interlocked.Read(ref _audioPacketsReceived);
+    public AudioJitterStats? CurrentAudioStats => Volatile.Read(ref _audioPlayer)?.GetStats();
+    internal bool EnableAudioPlaybackHardware { get; set; } = true;
 
     public event Action? Connected;
     public event Action<string>? Disconnected;
@@ -340,6 +352,7 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
     public event Action<int, int>? ResolutionChanged;
     public event Action<int, int, int, int, ResolutionLevel, ResolutionMode, string>? StreamConfigChanged;
     public event Action<HostStreamTelemetry>? TelemetryUpdated;
+    public event Action<bool>? AudioStateChanged;
 
     private readonly string? _selfDeviceId;
     private readonly DeviceIdentity _identity;
@@ -396,6 +409,9 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
         CurrentMaxFps = Math.Clamp(config.MaxFps, 1, 120);
         CurrentLossless = config.Lossless;
         CurrentResolutionMode = config.ResolutionMode;
+        AudioEnabled = config.EnableAudio;
+        AudioBitrateKbps = AudioFormatSpec.ClampBitrateKbps(config.AudioBitrateKbps);
+        AudioVolumePercent = Math.Clamp(config.AudioVolumePercent, 0, 100);
         _discovery = discovery;
         _selfDeviceId = selfDeviceId;
         _signalingClient = signalingClient;
@@ -565,7 +581,7 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
         {
             IPEndPoint? endpoint = null;
             Stream? stream = null;
-            ProtocolCapabilities offeredCapabilities = ProtocolCapabilities.FrameSeqAck;
+            ProtocolCapabilities offeredCapabilities = ProtocolCapabilities.FrameSeqAck | ProtocolCapabilities.AudioOpus;
             SecureChannel? preverifiedChannel = null;
             ServerHello? preverifiedHello = null;
             string cleanTarget = TargetIdOrHost.Replace(" ", "").Trim();
@@ -787,7 +803,9 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
                     stream, _identity.DeviceId, _identity.DeviceName, token, offeredCapabilities).ConfigureAwait(false);
             _activeSignalingSessionId = activeSignalingSessionId;
             SupportsFrameSeqAck = (offeredCapabilities & hello.Capabilities & ProtocolCapabilities.FrameSeqAck) != 0;
+            SupportsAudioOpus = (offeredCapabilities & hello.Capabilities & ProtocolCapabilities.AudioOpus) != 0;
             _channel = channel;
+            channel.SetAudioPacketHandler(OnAudioDatagramReceived);
             HostDeviceId = hello.HostId;
             HostDeviceName = hello.HostName;
 
@@ -942,10 +960,11 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
 
         Log.Info($"成功連線至 {HostDeviceName} ({HostDeviceId})！");
 
-        // 3. 送出初始視訊品質設定、輸入法模式與編解碼能力宣告
+        // 3. 送出初始視訊品質設定、輸入法模式、編解碼能力宣告與音訊串流初始化
         SendVideoSettings(_config.Quality, _config.MaxFps, _config.Lossless, _config.ResolutionMode);
         SendImeMode(_config.ImeMode);
         SendCodecCapabilities(MfCodecProbe.ProbeViewerSupportedCodecs());
+        InitializeAudioForSession();
 
         // 4. 若為 WAN UDP P2P 連線，啟動 Phase 5 P2P 路徑健康監控與自動重連協作
         if (_underlyingStream is ReliableUdpStream udpPathStream && _pathContext != null)
@@ -956,7 +975,11 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
                 _signalingClient,
                 _pathMonitorOptionsForTest,
                 () => _peerClosedCleanly || Volatile.Read(ref _disposed) != 0);
-            _pathMonitor.PathRecoveryStarted += _ => Decoder.BeginPathReconnection();
+            _pathMonitor.PathRecoveryStarted += _ =>
+            {
+                Decoder.BeginPathReconnection();
+                Volatile.Read(ref _audioPlayer)?.ResetBuffer();
+            };
             _pathMonitor.PathRecoveryCompleted += report =>
             {
                 if (report.Succeeded)
@@ -968,9 +991,13 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
             _pathMonitor.PathClosedNormally += (reason, detail) =>
             {
                 _peerClosedCleanly = true;
-                FireDisconnected(reason == P2PPathFailureType.PeerSessionTerminated
-                    ? "遠端工作階段已正常結束"
-                    : "遠端主機已主動結束連線");
+                string? policyMsg = SignalingClient.TryExtractPolicyMessageFromDetail(detail)
+                    ?? _signalingClient?.TryGetPolicyDisconnectMessage(_activeSignalingSessionId);
+                FireDisconnected(!string.IsNullOrWhiteSpace(policyMsg)
+                    ? policyMsg!
+                    : (reason == P2PPathFailureType.PeerSessionTerminated
+                        ? "遠端工作階段已正常結束"
+                        : "遠端主機已主動結束連線"));
                 try { _sessionCts.Cancel(); } catch { }
             };
             _pathMonitor.PathPermanentlyFailed += (reason, detail) =>
@@ -1022,8 +1049,10 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
         _pathMonitor = null;
         try { _pathContext?.Dispose(); } catch { }
         _pathContext = null;
+        DisposeAudioPlayer();
         try { _tcp?.Client?.Shutdown(SocketShutdown.Both); } catch { }
         var ch = Interlocked.Exchange(ref _channel, null);
+        try { ch?.SetAudioPacketHandler(null); } catch { }
         try { ch?.Dispose(); } catch { }
         try { _underlyingStream?.Dispose(); } catch { }
         _underlyingStream = null;
@@ -1402,7 +1431,10 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
                 Log.Info("遠端主機已結束連線");
                 _peerClosedCleanly = true;
                 _pathMonitor?.NotifyPeerClosedNormally("HostMsg.Disconnect received");
-                FireDisconnected("遠端主機已主動結束連線");
+                string? policyMsg = _signalingClient?.TryGetPolicyDisconnectMessage(_activeSignalingSessionId);
+                FireDisconnected(!string.IsNullOrWhiteSpace(policyMsg)
+                    ? policyMsg!
+                    : "遠端主機已主動結束連線");
                 try { _sessionCts.Cancel(); } catch { }
                 break;
             }
@@ -1500,7 +1532,141 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
                 RttUpdated?.Invoke(rttMs);
                 break;
             }
+            case HostMsg.AudioPacket:
+            {
+                HandleIncomingAudioPayload(payload);
+                break;
+            }
         }
+    }
+
+    private void InitializeAudioForSession()
+    {
+        if (!SupportsAudioOpus)
+        {
+            DisposeAudioPlayer();
+            AudioStateChanged?.Invoke(false);
+            return;
+        }
+
+        int targetJitterFrames = _underlyingStream is ReliableUdpStream ? 3 : 2;
+        lock (_audioPlayerLock)
+        {
+            var prev = Interlocked.Exchange(ref _audioPlayer, null);
+            try { prev?.Dispose(); } catch { }
+
+            var player = new WasapiAudioPlayer(targetJitterFrames)
+            {
+                Volume = AudioVolumePercent / 100f,
+                IsMuted = !AudioEnabled
+            };
+            Volatile.Write(ref _audioPlayer, player);
+            if (AudioEnabled && EnableAudioPlaybackHardware)
+            {
+                player.Start();
+            }
+        }
+
+        SendAudioControl(AudioEnabled, AudioBitrateKbps * 1000);
+        AudioStateChanged?.Invoke(AudioEnabled);
+    }
+
+    private void DisposeAudioPlayer()
+    {
+        lock (_audioPlayerLock)
+        {
+            var prev = Interlocked.Exchange(ref _audioPlayer, null);
+            if (prev != null)
+            {
+                try { prev.Dispose(); } catch { }
+            }
+        }
+    }
+
+    private void OnAudioDatagramReceived(ReadOnlySpan<byte> plain)
+    {
+        if (plain.Length <= 1 || plain[0] != (byte)HostMsg.AudioPacket) return;
+        Interlocked.Exchange(ref _lastInboundActivityTicks, Stopwatch.GetTimestamp());
+        HandleIncomingAudioPayload(plain[1..]);
+    }
+
+    private void HandleIncomingAudioPayload(ReadOnlySpan<byte> payload)
+    {
+        if (!MessageCodec.TryReadAudioPacket(payload, out uint seq, out _, out var flags, out byte codec, out var opusPayload))
+            return;
+        if (codec != 1) return;
+
+        Interlocked.Increment(ref _audioPacketsReceived);
+        Volatile.Read(ref _audioPlayer)?.EnqueuePacket(seq, opusPayload, flags);
+    }
+
+    public void SendAudioControl(bool enabled, int targetBitrateBps)
+    {
+        var ch = _channel;
+        if (ch == null) return;
+        int clamped = AudioFormatSpec.ClampBitrateBps(targetBitrateBps);
+        var w = PacketWriter.Rent((byte)ViewerMsg.AudioControl, 8)
+            .Bool(enabled)
+            .I32(clamped);
+        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+    }
+
+    public void SetAudioEnabled(bool enabled)
+    {
+        AudioEnabled = enabled;
+        _config.EnableAudio = enabled;
+        try { _config.Save(); } catch { }
+
+        lock (_audioPlayerLock)
+        {
+            var player = _audioPlayer;
+            if (player != null)
+            {
+                player.IsMuted = !enabled;
+                if (enabled && EnableAudioPlaybackHardware)
+                {
+                    player.Start();
+                }
+            }
+        }
+
+        if (SupportsAudioOpus)
+        {
+            SendAudioControl(enabled, AudioBitrateKbps * 1000);
+        }
+        AudioStateChanged?.Invoke(enabled);
+    }
+
+    public void SetAudioBitrateKbps(int kbps)
+    {
+        int clamped = AudioFormatSpec.ClampBitrateKbps(kbps);
+        AudioBitrateKbps = clamped;
+        _config.AudioBitrateKbps = clamped;
+        try { _config.Save(); } catch { }
+
+        if (SupportsAudioOpus)
+        {
+            SendAudioControl(AudioEnabled, clamped * 1000);
+        }
+        AudioStateChanged?.Invoke(AudioEnabled);
+    }
+
+    public void SetAudioVolumePercent(int percent, bool saveConfig = true)
+    {
+        int clamped = Math.Clamp(percent, 0, 100);
+        AudioVolumePercent = clamped;
+        _config.AudioVolumePercent = clamped;
+        if (saveConfig)
+        {
+            try { _config.Save(); } catch { }
+        }
+
+        var player = Volatile.Read(ref _audioPlayer);
+        if (player != null)
+        {
+            player.Volume = clamped / 100f;
+        }
+        AudioStateChanged?.Invoke(AudioEnabled);
     }
 
     private unsafe Cursor? CreateCustomCursor(int w, int h, int hx, int hy, ReadOnlySpan<byte> bgra)

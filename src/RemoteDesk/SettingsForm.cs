@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using RemoteDesk.Audio;
 using RemoteDesk.Common;
 using RemoteDesk.Controls;
 using RemoteDesk.Net;
@@ -129,7 +130,9 @@ internal sealed class SettingsForm : Form
     private readonly CheckBox _chkFitToWindow;
 
     // 4. Audio
+    private readonly CheckBox _chkHostAllowAudio;
     private readonly CheckBox _chkAudioEnabled;
+    private readonly ComboBox _cboAudioBitrate;
 
     // 5. Network
     private readonly Label _lblLocalIps;
@@ -519,15 +522,31 @@ internal sealed class SettingsForm : Form
         var pnlAudio = CreateContentPanel("Audio Settings (音訊設定)");
         var lblAudioBadge = new Label
         {
-            Text = "※ 遠端音訊傳輸功能目前為實驗性模組 (Coming Soon)",
-            ForeColor = Theme.Warning,
+            Text = "✓ 已啟用 Windows 原生 WASAPI Loopback ＋ Opus 低延遲加密串流（FEC 抗掉包・靜音零流量）",
+            ForeColor = Theme.Success,
             Font = Theme.SmallFont,
             Location = new Point(0, 44),
-            AutoSize = true
+            Size = new Size(580, 22)
         };
-        _chkAudioEnabled = CreateCheckBox("啟用遠端電腦音訊同步播放 (實驗性)", false, 76);
-        _chkAudioEnabled.Enabled = false;
-        pnlAudio.Controls.AddRange(new Control[] { lblAudioBadge, _chkAudioEnabled });
+        _chkHostAllowAudio = CreateCheckBox("被控時允許傳輸本機系統音效 (WASAPI Loopback，免安裝虛擬音效卡)", _hostConfig.AllowAudio, 76);
+        _chkAudioEnabled = CreateCheckBox("控制遠端電腦時自動開啟遠端系統音效播放", _viewerConfig.EnableAudio, 110);
+        pnlAudio.Controls.Add(CreateLabel("Opus 音訊串流位元率 (Audio Bitrate，連線中可透過工具列即時切換)：", 154));
+        int bitrateIdx = _viewerConfig.AudioBitrateKbps <= 52 ? 0 : (_viewerConfig.AudioBitrateKbps >= 80 ? 2 : 1);
+        _cboAudioBitrate = CreateComboBox(new[]
+        {
+            "語音省流 (48 kbps · 約 6 KB/s)",
+            "平衡推薦 (64 kbps · 約 8 KB/s - 推薦標準)",
+            "高音質影音 (96 kbps · 約 12 KB/s)"
+        }, bitrateIdx, 180);
+        var lblAudioTip = new Label
+        {
+            Text = "※ 系統無聲超過 400ms 自動停發（0 bps 零頻寬）；外網 P2P 走獨立 AES-256-GCM UDP 通道，絕不拖慢滑鼠鍵盤與畫面。",
+            ForeColor = Theme.TextSecondary,
+            Font = Theme.SmallFont,
+            Location = new Point(0, 224),
+            Size = new Size(580, 36)
+        };
+        pnlAudio.Controls.AddRange(new Control[] { lblAudioBadge, _chkHostAllowAudio, _chkAudioEnabled, _cboAudioBitrate, lblAudioTip });
 
         // 5. Network Panel
         var pnlNetwork = CreateContentPanel("Network Settings (網路與通訊埠)");
@@ -646,7 +665,7 @@ internal sealed class SettingsForm : Form
         pnlAccount.Controls.AddRange(new Control[] { _lblDeviceId, _lblDeviceName, _lblFingerprint, btnRegenerate, lblAccountMode });
 
         // 7. About Panel (關於本機)
-        string appVer = typeof(SettingsForm).Assembly.GetName().Version?.ToString(3) ?? "2.1.0";
+        string appVer = typeof(SettingsForm).Assembly.GetName().Version?.ToString(3) ?? "2.2.0";
         var pnlAbout = CreateContentPanel("About This Device (關於本機)");
         var lblAppVersion = new Label
         {
@@ -849,11 +868,12 @@ internal sealed class SettingsForm : Form
             }
         }
 
-        // 1. 安全性設定更新
+        // 1. 安全性與被控端設定更新
         _hostConfig.UnattendedAccessEnabled = _chkUnattendedAccess.Checked;
         _hostConfig.AutoAcceptTrustedDevices = _chkAutoAcceptTrusted.Checked;
         _hostConfig.AllowInteractive = _chkAllowInteractive.Checked;
         _hostConfig.AllowClipboard = _chkAllowClipboard.Checked;
+        _hostConfig.AllowAudio = _chkHostAllowAudio.Checked;
         _hostConfig.SignalingServerUrl = _txtSignalingUrl.Text.Trim();
         _hostConfig.TrySave();
 
@@ -867,6 +887,13 @@ internal sealed class SettingsForm : Form
         _viewerConfig.ResolutionMode = (ResolutionMode)Math.Clamp(_cboResolutionMode.SelectedIndex, 0, 2);
         _viewerConfig.ImeMode = _cboDefaultIme.SelectedIndex == 0 ? ImeSyncMode.Bound : ImeSyncMode.Local;
         _viewerConfig.FitToWindow = _chkFitToWindow.Checked;
+        _viewerConfig.EnableAudio = _chkAudioEnabled.Checked;
+        _viewerConfig.AudioBitrateKbps = _cboAudioBitrate.SelectedIndex switch
+        {
+            0 => 48,
+            2 => 96,
+            _ => 64
+        };
         _viewerConfig.ThemeMode = _cboTheme.SelectedIndex switch
         {
             0 => "Dark",

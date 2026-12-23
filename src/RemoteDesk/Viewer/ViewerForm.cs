@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using RemoteDesk.Common;
+using RemoteDesk.Controls;
 using RemoteDesk.Native;
 
 namespace RemoteDesk.Viewer;
@@ -23,6 +24,8 @@ internal sealed class ViewerForm : Form
     private readonly ToolStripButton _btnFitWindow;
     private readonly ToolStripDropDownButton _btnQuality;
     private readonly ToolStripDropDownButton _btnResolutionMode;
+    private readonly ToolStripSplitButton _btnAudio;
+    private readonly AudioControlPopup _audioPopup;
     private readonly ToolStripButton _btnFullscreen;
     private readonly ToolStripButton _btnDisconnect;
 
@@ -52,11 +55,13 @@ internal sealed class ViewerForm : Form
     internal bool SelectedLossless => _lossless;
     internal string QualityButtonText => _btnQuality.Text ?? "";
     internal string ResolutionModeButtonText => _btnResolutionMode.Text ?? "";
+    internal string AudioButtonText => _btnAudio.Text ?? "";
     internal string LatencyLabelText => _lblLatency.Text ?? "";
     internal string FpsLabelText => _lblFps.Text ?? "";
     internal string ResolutionLabelText => _lblResolution.Text ?? "";
     internal ToolStripDropDownButton QualityDropDown => _btnQuality;
     internal ToolStripDropDownButton ResolutionModeDropDown => _btnResolutionMode;
+    internal ToolStripSplitButton AudioSplitButton => _btnAudio;
 
     public ViewerForm(ViewerSession session)
     {
@@ -126,6 +131,28 @@ internal sealed class ViewerForm : Form
         _btnResolutionMode.DropDownItems.Add("Original 原生鎖定 (強制維持原始解析度)", null, (_, _) => SetResolutionMode(ResolutionMode.Original));
         _btnResolutionMode.DropDownItems.Add("Performance 流暢優先 (積極確保操作順暢)", null, (_, _) => SetResolutionMode(ResolutionMode.Performance));
 
+        // 遠端系統音效控制（點擊主體一鍵靜音／開啟；箭頭展開現代化音量滑桿與音質控制面板）
+        _audioPopup = new AudioControlPopup();
+        _audioPopup.AudioEnabledChanged += enabled => _session.SetAudioEnabled(enabled);
+        _audioPopup.VolumeChanged += (percent, commit) => _session.SetAudioVolumePercent(percent, saveConfig: commit);
+        _audioPopup.BitrateSelected += kbps => _session.SetAudioBitrateKbps(kbps);
+
+        _btnAudio = new ToolStripSplitButton
+        {
+            DropDown = _audioPopup,
+            ToolTipText = "點擊主體一鍵靜音／開啟；點擊箭頭調整音量滑桿與 Opus 位元率"
+        };
+        _btnAudio.ButtonClick += (_, _) =>
+        {
+            if (_session.SupportsAudioOpus)
+                _session.SetAudioEnabled(!_session.AudioEnabled);
+        };
+        _btnAudio.DropDownOpening += (_, _) =>
+        {
+            _audioPopup.SyncState(_session.AudioEnabled, _session.AudioVolumePercent, _session.AudioBitrateKbps, _session.IsUdpTransport);
+        };
+        UpdateAudioButtonState();
+
         // 全螢幕按鈕
         _btnFullscreen = new ToolStripButton("全螢幕 (F11)");
         _btnFullscreen.Click += (_, _) => ToggleFullscreen();
@@ -144,6 +171,7 @@ internal sealed class ViewerForm : Form
             _btnFitWindow,
             _btnQuality,
             _btnResolutionMode,
+            _btnAudio,
             _btnFullscreen,
             new ToolStripSeparator(),
             _btnDisconnect
@@ -192,6 +220,7 @@ internal sealed class ViewerForm : Form
         _session.CaretReceived += (x, y, h) => _imeClient.UpdateCaretPosition(x, y, h);
         _session.ClipboardReceived += OnSessionClipboardReceived;
         _session.RttUpdated += ms => SafeUiInvoke(() => UpdateLatencyFromRtt(ms));
+        _session.AudioStateChanged += _ => SafeUiInvoke(UpdateAudioButtonState);
         _session.Disconnected += reason => SafeUiInvoke(() =>
         {
             MessageBox.Show(this, $"連線已結束: {reason}", "RemoteDesk", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -336,6 +365,34 @@ internal sealed class ViewerForm : Form
         ResolutionMode.Performance => "解析度: 流暢優先",
         _ => "解析度: 自動"
     };
+
+    private void UpdateAudioButtonState()
+    {
+        if (!_session.SupportsAudioOpus)
+        {
+            _btnAudio.Enabled = false;
+            _btnAudio.Text = "聲音: 對方未支援";
+            _btnAudio.BackColor = Color.Transparent;
+            _btnAudio.ForeColor = Color.Gray;
+            return;
+        }
+
+        _btnAudio.Enabled = true;
+        if (_session.AudioEnabled)
+        {
+            _btnAudio.Text = $"聲音: 開 ({_session.AudioBitrateKbps}k)";
+            _btnAudio.BackColor = Color.FromArgb(24, 96, 62);
+            _btnAudio.ForeColor = Color.White;
+            _btnAudio.ToolTipText = $"遠端音效已開啟 ({_session.AudioBitrateKbps} kbps / 音量 {_session.AudioVolumePercent}%)，點擊主體可立即靜音";
+        }
+        else
+        {
+            _btnAudio.Text = "聲音: 靜音";
+            _btnAudio.BackColor = Color.Transparent;
+            _btnAudio.ForeColor = Color.Silver;
+            _btnAudio.ToolTipText = "遠端音效已靜音（0 頻寬消耗），點擊主體可立即開啟";
+        }
+    }
 
     private void UpdateResolutionStatusLabel()
     {
@@ -552,6 +609,7 @@ internal sealed class ViewerForm : Form
     {
         if (disposing)
         {
+            _audioPopup.Dispose();
             _keyboardHook?.Dispose();
             _keyboardHook = null;
             _imeClient.Dispose();

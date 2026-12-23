@@ -1316,7 +1316,7 @@ public class FrameSeqAckSecurityTests
                         Capabilities: caps),
                     cts.Token);
                 using var _hc = hostCh;
-                Assert.Equal(ProtocolCapabilities.FrameSeqAck, clientHello.Capabilities);
+                Assert.True((clientHello.Capabilities & ProtocolCapabilities.FrameSeqAck) != 0);
 
                 // 收取 DeviceIdentity 驗證並回應 OK
                 var auth = await hostCh.ReceiveAsync(cts.Token);

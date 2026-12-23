@@ -7,6 +7,14 @@ using System.Text;
 
 namespace RemoteDesk.Common;
 
+internal delegate void AudioDatagramHandler(ReadOnlySpan<byte> payload);
+
+internal interface IAudioDatagramTransport
+{
+    bool TrySendAudioDatagram(ReadOnlySpan<byte> payload);
+    void SetAudioDatagramHandler(AudioDatagramHandler? handler);
+}
+
 internal interface IDualLaneTransport
 {
     bool IsDualLaneActive { get; }
@@ -87,6 +95,19 @@ internal sealed class SecureChannel : IDisposable
     private readonly SemaphoreSlim _lane0SendLock = new(1, 1);
     private readonly SemaphoreSlim _lane1SendLock = new(1, 1);
 
+    // 獨立低延遲音訊加密通道 (UDP 不重傳 Datagram + 防重放滑動視窗)
+    private readonly IAudioDatagramTransport? _audioTransport;
+    private readonly AesGcm _sendAesAudio;
+    private readonly AesGcm _recvAesAudio;
+    private ulong _sendAudioCounter;
+    private readonly object _audioSendLock = new();
+    private readonly object _audioRecvLock = new();
+    private bool _audioReplayInitialized;
+    private ulong _audioReplayMaxSeq;
+    private ulong _audioReplayMask;
+    private AudioDatagramHandler? _audioPacketReceived;
+    private long _audioDatagramsDroppedAuthOrReplay;
+
     // 單通道相容鎖與非自旋高優先權等待閘門
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly SemaphoreSlim _lowPriorityLock = new(1, 1);
@@ -143,6 +164,8 @@ internal sealed class SecureChannel : IDisposable
     public byte[] Transcript { get; }
     public string VerificationCode => Crypto.VerificationCode(Transcript);
     public bool IsDualLaneActive => _dualLaneActive;
+    public bool SupportsUnreliableAudioDatagram => _audioTransport != null;
+    public long AudioDatagramsDroppedAuthOrReplay => Interlocked.Read(ref _audioDatagramsDroppedAuthOrReplay);
     public long BytesSent;
     public long BytesReceived;
     public int PendingLowPriorityCount => Volatile.Read(ref _pendingLowPriority);
@@ -195,13 +218,29 @@ internal sealed class SecureChannel : IDisposable
         return (avgMbps, peakMbps);
     }
 
-    private SecureChannel(Stream stream, byte[] sendKey, byte[] recvKey, byte[]? sendKeyLane0, byte[]? recvKeyLane0, byte[] transcript)
+    private SecureChannel(
+        Stream stream,
+        byte[] sendKey,
+        byte[] recvKey,
+        byte[]? sendKeyLane0,
+        byte[]? recvKeyLane0,
+        byte[] sendKeyAudio,
+        byte[] recvKeyAudio,
+        byte[] transcript)
     {
         _stream = stream;
         _trackWriteWait = stream is not RemoteDesk.Net.ReliableUdpStream;
         _sendAes = new AesGcm(sendKey, TagSize);
         _recvAes = new AesGcm(recvKey, TagSize);
+        _sendAesAudio = new AesGcm(sendKeyAudio, TagSize);
+        _recvAesAudio = new AesGcm(recvKeyAudio, TagSize);
         Transcript = transcript;
+
+        if (stream is IAudioDatagramTransport audioTransport)
+        {
+            _audioTransport = audioTransport;
+            _audioTransport.SetAudioDatagramHandler(OnRawAudioDatagramReceived);
+        }
 
         if (sendKeyLane0 != null && recvKeyLane0 != null && stream is IDualLaneTransport dualTransport && dualTransport.IsDualLaneActive)
         {
@@ -282,6 +321,148 @@ internal sealed class SecureChannel : IDisposable
             if (_priorityDrainedTcs == null || _priorityDrainedTcs.Task.IsCompleted)
                 _priorityDrainedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             return _priorityDrainedTcs.Task;
+        }
+    }
+
+    public void SetAudioPacketHandler(AudioDatagramHandler? handler)
+    {
+        Volatile.Write(ref _audioPacketReceived, handler);
+    }
+
+    /// <summary>
+    /// 發送低延遲加密音訊封包：
+    /// - WAN UDP (ReliableUdpStream)：以獨立 AES-256-GCM 金鑰打包為不重傳 Datagram，零 HoL 阻塞且不與視訊/鍵鼠搶鎖。
+    /// - LAN TCP：經高優先權加密通道送出。
+    /// </summary>
+    public async ValueTask<bool> TrySendAudioPacketAsync(ReadOnlyMemory<byte> plain, CancellationToken ct = default)
+    {
+        if (plain.IsEmpty) return false;
+
+        if (_audioTransport != null)
+        {
+            if (plain.Length + 8 + TagSize > RemoteDesk.Net.ReliableUdpStream.MaxPayloadSize)
+                return false;
+            if (!TryEnterActiveOp()) return false;
+            try
+            {
+                int datagramLen = 8 + plain.Length + TagSize;
+                byte[] buf = ArrayPool<byte>.Shared.Rent(datagramLen);
+                try
+                {
+                    ulong seq;
+                    lock (_audioSendLock)
+                    {
+                        if (IsDisposed) return false;
+                        seq = ++_sendAudioCounter;
+                        Span<byte> nonce = stackalloc byte[12];
+                        BinaryPrimitives.WriteUInt64LittleEndian(nonce[4..], seq);
+                        BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(0, 8), seq);
+                        _sendAesAudio.Encrypt(
+                            nonce,
+                            plain.Span,
+                            buf.AsSpan(8, plain.Length),
+                            buf.AsSpan(8 + plain.Length, TagSize));
+                    }
+
+                    bool sent = _audioTransport.TrySendAudioDatagram(buf.AsSpan(0, datagramLen));
+                    if (sent) RecordSentBytes(datagramLen);
+                    return sent;
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buf);
+                }
+            }
+            finally
+            {
+                ExitActiveOp();
+            }
+        }
+
+        try
+        {
+            await SendAsync(plain, highPriority: true, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void OnRawAudioDatagramReceived(ReadOnlySpan<byte> datagram)
+    {
+        if (datagram.Length <= 8 + TagSize || datagram.Length > RemoteDesk.Net.ReliableUdpStream.MaxPayloadSize)
+            return;
+        if (!TryEnterActiveOp()) return;
+        try
+        {
+            ulong seq = BinaryPrimitives.ReadUInt64LittleEndian(datagram[0..8]);
+            if (seq == 0) return;
+
+            int plainLen = datagram.Length - 8 - TagSize;
+            Span<byte> plainBuf = stackalloc byte[plainLen];
+            Span<byte> nonce = stackalloc byte[12];
+            BinaryPrimitives.WriteUInt64LittleEndian(nonce[4..], seq);
+
+            lock (_audioRecvLock)
+            {
+                if (IsDisposed) return;
+
+                if (_audioReplayInitialized)
+                {
+                    if (seq <= _audioReplayMaxSeq)
+                    {
+                        ulong diff = _audioReplayMaxSeq - seq;
+                        if (diff >= 64 || ((_audioReplayMask >> (int)diff) & 1UL) != 0)
+                        {
+                            Interlocked.Increment(ref _audioDatagramsDroppedAuthOrReplay);
+                            return;
+                        }
+                    }
+                }
+
+                try
+                {
+                    _recvAesAudio.Decrypt(
+                        nonce,
+                        datagram.Slice(8, plainLen),
+                        datagram.Slice(8 + plainLen, TagSize),
+                        plainBuf);
+                }
+                catch
+                {
+                    Interlocked.Increment(ref _audioDatagramsDroppedAuthOrReplay);
+                    return;
+                }
+
+                // 認證通過後才推進防重放視窗
+                if (!_audioReplayInitialized)
+                {
+                    _audioReplayInitialized = true;
+                    _audioReplayMaxSeq = seq;
+                    _audioReplayMask = 1UL;
+                }
+                else if (seq > _audioReplayMaxSeq)
+                {
+                    ulong shift = seq - _audioReplayMaxSeq;
+                    _audioReplayMask = shift >= 64 ? 1UL : ((_audioReplayMask << (int)shift) | 1UL);
+                    _audioReplayMaxSeq = seq;
+                }
+                else
+                {
+                    ulong diff = _audioReplayMaxSeq - seq;
+                    _audioReplayMask |= 1UL << (int)diff;
+                }
+            }
+
+            Interlocked.Add(ref BytesReceived, datagram.Length);
+            var handler = Volatile.Read(ref _audioPacketReceived);
+            handler?.Invoke(plainBuf);
+        }
+        finally
+        {
+            ExitActiveOp();
         }
     }
 
@@ -798,6 +979,7 @@ internal sealed class SecureChannel : IDisposable
     {
         if (Interlocked.Exchange(ref _disposeFlag, 1) != 0) return;
 
+        try { _audioTransport?.SetAudioDatagramHandler(null); } catch { }
         try { _disposeCts.Cancel(); } catch { }
         try { _pumpCts?.Cancel(); } catch { }
         try { _stream.Dispose(); } catch { }
@@ -854,6 +1036,8 @@ internal sealed class SecureChannel : IDisposable
             _recvAes.Dispose();
             _sendAesLane0?.Dispose();
             _recvAesLane0?.Dispose();
+            _sendAesAudio.Dispose();
+            _recvAesAudio.Dispose();
         }
     }
 
@@ -871,6 +1055,13 @@ internal sealed class SecureChannel : IDisposable
         var c2sCtrl = HKDF.DeriveKey(HashAlgorithmName.SHA256, secret, 32, transcript, "RDSK c2s ctrl"u8.ToArray());
         var s2cCtrl = HKDF.DeriveKey(HashAlgorithmName.SHA256, secret, 32, transcript, "RDSK s2c ctrl"u8.ToArray());
         return (c2sCtrl, s2cCtrl);
+    }
+
+    private static (byte[] c2sAudio, byte[] s2cAudio) DeriveAudioKeys(byte[] secret, byte[] transcript)
+    {
+        var c2sAudio = HKDF.DeriveKey(HashAlgorithmName.SHA256, secret, 32, transcript, "RDSK c2s audio"u8.ToArray());
+        var s2cAudio = HKDF.DeriveKey(HashAlgorithmName.SHA256, secret, 32, transcript, "RDSK s2c audio"u8.ToArray());
+        return (c2sAudio, s2cAudio);
     }
 
     private static byte[] Agree(ECDiffieHellman me, byte[] peerSpki)
@@ -904,6 +1095,7 @@ internal sealed class SecureChannel : IDisposable
         var transcript = SHA256.HashData(Crypto.Concat(clientHello, serverHelloBytes));
         var secret = Agree(ecdh, serverPub);
         var (c2s, s2c) = DeriveKeys(secret, transcript);
+        var (c2sAudio, s2cAudio) = DeriveAudioKeys(secret, transcript);
 
         bool dualLaneActive = offerDualLane && serverAcceptedDualLane && stream is IDualLaneTransport;
         byte[]? c2sCtrl = null;
@@ -914,7 +1106,7 @@ internal sealed class SecureChannel : IDisposable
             ((IDualLaneTransport)stream).ActivateDualLaneTransport(enableSack: true);
         }
 
-        return (new SecureChannel(stream, c2s, s2c, c2sCtrl, s2cCtrl, transcript), hello);
+        return (new SecureChannel(stream, c2s, s2c, c2sCtrl, s2cCtrl, c2sAudio, s2cAudio, transcript), hello);
     }
 
     /// <summary>主機：讀取 ClientHello，回覆 ServerHello 並建立加密通道。</summary>
@@ -944,6 +1136,7 @@ internal sealed class SecureChannel : IDisposable
         var transcript = SHA256.HashData(Crypto.Concat(clientHelloBytes, serverHelloBytes));
         var secret = Agree(ecdh, clientPub);
         var (c2s, s2c) = DeriveKeys(secret, transcript);
+        var (c2sAudio, s2cAudio) = DeriveAudioKeys(secret, transcript);
 
         byte[]? c2sCtrl = null;
         byte[]? s2cCtrl = null;
@@ -953,7 +1146,7 @@ internal sealed class SecureChannel : IDisposable
             ((IDualLaneTransport)stream).ActivateDualLaneTransport(enableSack: true);
         }
 
-        return (new SecureChannel(stream, s2c, c2s, s2cCtrl, c2sCtrl, transcript), ch);
+        return (new SecureChannel(stream, s2c, c2s, s2cCtrl, c2sCtrl, s2cAudio, c2sAudio, transcript), ch);
     }
 
     public static void TuneSocket(Socket s)

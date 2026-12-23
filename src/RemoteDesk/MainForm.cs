@@ -115,6 +115,9 @@ internal sealed class MainForm : Form, IHostUi
     private Button _btnImeMode = null!;
     private Button _btnSpecialKeys = null!;
     private Button _btnClipboardSync = null!;
+    private Button _btnAudioToggle = null!;
+    private AudioControlPopup? _audioPopup;
+    private long _audioPopupClosedAtMs;
     private Button _btnFullscreen = null!;
     private Button _btnSessionSettings = null!;
     private Button _btnSessionDisconnect = null!;
@@ -912,6 +915,20 @@ internal sealed class MainForm : Form, IHostUi
         };
         UpdateClipboardButtonState();
 
+        // 遠端系統音效 (純向量喇叭圖標：點擊開啟現代化音量滑桿與音質面板)
+        _btnAudioToggle = new Button
+        {
+            ImageAlign = ContentAlignment.MiddleCenter,
+            Size = new Size(34, 30),
+            BackColor = Theme.SurfaceElevated,
+            FlatStyle = FlatStyle.Flat,
+            Cursor = Cursors.Hand
+        };
+        _btnAudioToggle.FlatAppearance.BorderColor = Theme.Border;
+        _btnAudioToggle.Click += OnAudioToggleClick;
+        _btnAudioToggle.MouseUp += OnAudioToggleMouseUp;
+        UpdateAudioButtonState(null);
+
         // 全螢幕切換 (圖標 ⛶)
         _btnFullscreen = new Button
         {
@@ -963,7 +980,7 @@ internal sealed class MainForm : Form, IHostUi
         {
             _lblSessionToolbarInfo,
             _pnlMonitors, _sepSession1,
-            _btnImeMode, _btnSpecialKeys, _btnClipboardSync, _btnFullscreen, _btnSessionSettings,
+            _btnImeMode, _btnSpecialKeys, _btnClipboardSync, _btnAudioToggle, _btnFullscreen, _btnSessionSettings,
             _btnSessionDisconnect
         });
 
@@ -1435,6 +1452,11 @@ internal sealed class MainForm : Form, IHostUi
         _btnFullscreen.Location = new Point(right - _btnFullscreen.Width, btnY);
         right -= _btnFullscreen.Width + 4;
 
+        // [ 🔊 ] 遠端音效開關／右鍵位元率與音量選單
+        _btnAudioToggle.Size = new Size(34, btnH);
+        _btnAudioToggle.Location = new Point(right - _btnAudioToggle.Width, btnY);
+        right -= _btnAudioToggle.Width + 4;
+
         // [ 📋 ] 剪貼簿同步
         _btnClipboardSync.Size = new Size(34, btnH);
         _btnClipboardSync.Location = new Point(right - _btnClipboardSync.Width, btnY);
@@ -1507,6 +1529,100 @@ internal sealed class MainForm : Form, IHostUi
         _btnClipboardSync.ForeColor = _viewerConfig.SyncClipboard ? Theme.Success : Theme.TextSecondary;
         _btnClipboardSync.BackColor = _viewerConfig.SyncClipboard ? Color.FromArgb(20, 50, 35) : Theme.SurfaceElevated;
         _sessionToolTip.SetToolTip(_btnClipboardSync, _viewerConfig.SyncClipboard ? "雙向剪貼簿同步：開啟 (點擊停用)" : "雙向剪貼簿同步：關閉 (點擊啟用)");
+    }
+
+    private void OnAudioToggleClick(object? sender, EventArgs e)
+    {
+        ShowOrToggleAudioPopup();
+    }
+
+    private void OnAudioToggleMouseUp(object? sender, MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Right)
+        {
+            ShowOrToggleAudioPopup();
+        }
+    }
+
+    private void ShowOrToggleAudioPopup()
+    {
+        if (_currentSession?.Session is not { } sess || !sess.SupportsAudioOpus) return;
+
+        // 若使用者剛點擊同一個按鈕使彈窗自動收合（< 180ms），則維持關閉不重開
+        if (_audioPopup != null && _audioPopup.Visible)
+        {
+            _audioPopup.Close();
+            return;
+        }
+        if (Environment.TickCount64 - _audioPopupClosedAtMs < 180)
+            return;
+
+        if (_audioPopup == null)
+        {
+            _audioPopup = new AudioControlPopup();
+            _audioPopup.Closed += (_, _) => _audioPopupClosedAtMs = Environment.TickCount64;
+            _audioPopup.AudioEnabledChanged += enabled =>
+            {
+                if (_currentSession?.Session is { } s && s.SupportsAudioOpus)
+                {
+                    s.SetAudioEnabled(enabled);
+                    UpdateAudioButtonState(_currentSession);
+                }
+            };
+            _audioPopup.VolumeChanged += (percent, commit) =>
+            {
+                if (_currentSession?.Session is { } s && s.SupportsAudioOpus)
+                {
+                    s.SetAudioVolumePercent(percent, saveConfig: commit);
+                    UpdateAudioButtonState(_currentSession);
+                }
+            };
+            _audioPopup.BitrateSelected += kbps =>
+            {
+                if (_currentSession?.Session is { } s && s.SupportsAudioOpus)
+                {
+                    s.SetAudioBitrateKbps(kbps);
+                    UpdateAudioButtonState(_currentSession);
+                }
+            };
+        }
+
+        _audioPopup.SyncState(sess.AudioEnabled, sess.AudioVolumePercent, sess.AudioBitrateKbps, sess.IsUdpTransport);
+        _audioPopup.ShowAnchored(_btnAudioToggle);
+    }
+
+    private void UpdateAudioButtonState(SessionTabItem? item)
+    {
+        var sess = item?.Session;
+        bool supported = sess?.SupportsAudioOpus ?? false;
+        bool enabled = supported && sess!.AudioEnabled && sess.AudioVolumePercent > 0;
+
+        Color iconColor = !supported
+            ? Theme.TextSecondary
+            : (enabled ? Theme.Success : Theme.TextSecondary);
+        var prevImg = _btnAudioToggle.Image;
+        _btnAudioToggle.Image = VectorIcons.CreateAudioBitmap(16, 16, iconColor, muted: !enabled);
+        prevImg?.Dispose();
+
+        _btnAudioToggle.Enabled = supported || sess == null;
+        _btnAudioToggle.BackColor = enabled ? Color.FromArgb(20, 50, 35) : Theme.SurfaceElevated;
+
+        if (sess == null)
+        {
+            _sessionToolTip.SetToolTip(_btnAudioToggle, "遠端系統音效（點擊開啟音量滑桿與音質控制）");
+        }
+        else if (!supported)
+        {
+            _sessionToolTip.SetToolTip(_btnAudioToggle, "遠端系統音效：對方主機尚未啟用或版本不支援音訊串流");
+        }
+        else if (enabled)
+        {
+            _sessionToolTip.SetToolTip(_btnAudioToggle, $"遠端系統音效：開啟 ({sess.AudioBitrateKbps} kbps · 音量 {sess.AudioVolumePercent}%)\n點擊開啟音量滑桿、靜音與音質面板");
+        }
+        else
+        {
+            _sessionToolTip.SetToolTip(_btnAudioToggle, "遠端系統音效：已靜音 (0 頻寬消耗)\n點擊開啟音量滑桿與音效開關");
+        }
     }
 
     private void SwitchToHomeTab()
@@ -1645,6 +1761,7 @@ internal sealed class MainForm : Form, IHostUi
 
         _pnlMonitors.ResumeLayout(true);
         UpdateImeButtonState(item.ImeClient.Mode);
+        UpdateAudioButtonState(item);
         UpdateHeaderLayout();
         UpdateSessionToolbarLayout();
     }
@@ -1780,10 +1897,13 @@ internal sealed class MainForm : Form, IHostUi
                     _viewerConfig.MaxFps,
                     _viewerConfig.Lossless,
                     _viewerConfig.ResolutionMode);
+                tab.Session.SetAudioBitrateKbps(_viewerConfig.AudioBitrateKbps);
+                tab.Session.SetAudioEnabled(_viewerConfig.EnableAudio);
             }
             if (_currentSession != null)
             {
                 UpdateSessionMetrics(_currentSession);
+                UpdateAudioButtonState(_currentSession);
             }
         }, _server.TrustStore, _server.Identity);
         dlg.ShowDialog(this);
@@ -2465,6 +2585,14 @@ internal sealed class MainForm : Form, IHostUi
                 }
             };
 
+            session.AudioStateChanged += _ =>
+            {
+                if (_currentSession == tabItem && !IsDisposed && IsHandleCreated)
+                {
+                    BeginInvoke(() => UpdateAudioButtonState(tabItem));
+                }
+            };
+
             session.WallpaperReceived += bytes =>
             {
                 try
@@ -2784,6 +2912,8 @@ internal sealed class MainForm : Form, IHostUi
             try { prevConnCts.Dispose(); } catch { }
         }
 
+        try { _audioPopup?.Dispose(); } catch { }
+        _audioPopup = null;
         try { _sessionToolTip.Dispose(); } catch { }
         try { ClearDeviceCardsAndDispose(); } catch { }
 

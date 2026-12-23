@@ -367,7 +367,11 @@ internal sealed class HostServer : IDisposable
             lock (_sessionLock) { busy = _activeSession != null; }
 
             var (secChannel, clientHello) = await SecureChannel.ServerHandshakeAsync(stream, ch =>
-                new ServerHello(
+            {
+                ProtocolCapabilities hostCaps = ProtocolCapabilities.FrameSeqAck;
+                if (_config.AllowAudio)
+                    hostCaps |= ProtocolCapabilities.AudioOpus;
+                return new ServerHello(
                     Protocol.Version,
                     _config.DeviceId,
                     _config.DeviceName,
@@ -376,8 +380,9 @@ internal sealed class HostServer : IDisposable
                     hasPassword,
                     _config.AllowInteractive,
                     busy,
-                    ch.Capabilities & ProtocolCapabilities.FrameSeqAck
-                ), cts.Token).ConfigureAwait(false);
+                    ch.Capabilities & hostCaps
+                );
+            }, cts.Token).ConfigureAwait(false);
 
             channel = secChannel;
             cts.CancelAfter(TimeSpan.FromSeconds(60)); // 重設逾時給使用者確認
@@ -700,7 +705,10 @@ internal sealed class HostServer : IDisposable
             }
 
             // 3. 建立 HostSession 並於回覆 OK 前先行原子註冊 ActiveSession，避免併發握手覆寫或控制端競態
-            var session = new HostSession(channel, clientHello, remoteEndpoint, _ui);
+            var session = new HostSession(channel, clientHello, remoteEndpoint, _ui)
+            {
+                AllowAudio = _config.AllowAudio
+            };
             bool alreadyOccupied = false;
             lock (_sessionLock)
             {

@@ -1,8 +1,8 @@
 # RemoteDesk
 
-**極致流暢、免註冊零帳號的 Windows 10/11 原生 P2P 遠端桌面控制系統**（.NET 9 + WinForms + Direct3D 11 / DXGI + Media Foundation）
+**極致流暢、免註冊零帳號的 Windows 10/11 原生 P2P 遠端桌面控制系統**（.NET 9 + WinForms + Direct3D 11 / DXGI + Media Foundation + WASAPI / Opus）
 
-RemoteDesk 採用 **「LAN 區網 TCP 直連 ＋ WAN 純 P2P IPv4 UDP 穿透」** 雙模自動路由架構：輸入對方 9 位數裝置 ID 即可自動判斷同區網高速直連或跨外網 P2P 穿透，所有桌面畫面與鍵鼠輸入均於控制端與被控端之間以 **AES-256-GCM 端對端加密**點對點直傳，絕不經第三方伺服器中繼。
+RemoteDesk 採用 **「LAN 區網 TCP 直連 ＋ WAN 純 P2P IPv4 UDP 穿透」** 雙模自動路由架構：輸入對方 9 位數裝置 ID 即可自動判斷同區網高速直連或跨外網 P2P 穿透，所有桌面畫面、系統音效與鍵鼠輸入均於控制端與被控端之間以 **AES-256-GCM 端對端加密**點對點直傳，絕不經第三方伺服器中繼。
 
 > **最新版本下載**：前往 [GitHub Releases](https://github.com/ItingLai/RemoteDesk/releases/latest) 下載 **`RemoteDeskSetup.exe`**（推薦，自動安裝 .NET 9 Desktop Runtime）或 **`RemoteDesk.msi`**。
 
@@ -12,7 +12,8 @@ RemoteDesk 採用 **「LAN 區網 TCP 直連 ＋ WAN 純 P2P IPv4 UDP 穿透」*
 
 - **LAN / WAN 雙模自動切換**：同區域網路透過 UDP 廣播探測並嚴格校驗遠端 `HostId`（防私網撞號）建立高速 TCP 直連；跨外網時經由中央 Signaling 協助多網卡 STUN / ICE 雙向打洞（支援 Multi-WAN / CGNAT `prflx` 穿透），畫面與操作 100% 端對端直連。
 - **硬體編解碼＋零配置 60 FPS 串流管線**：整合 DXGI Desktop Duplication、Media Foundation 硬體視訊編解碼、LZ4 零配置壓縮、SIMD 解碼、雙階段增量 `MoveRectangle` 與 Direct3D SwapChain 繪製，徹底解除 UI 執行緒阻塞。
-- **雙通道優先排程與 SACK 可靠 UDP**：`ReliableUdpStream` 與 `SecureChannel` 實作控制通道／影像通道隔離、選擇性確認（SACK）、RFC 6298 SRTT/RTO 估算與 Token Bucket 節流；高畫質滿載或 1%–3% 掉包環境下鍵鼠操控依然跟手，網路切換時透過 `P2PPathMonitor` 與 `PathEpoch` 無縫切換備援路徑。
+- **低延遲遠端系統音效串流（WASAPI + Opus）**：以 WASAPI Loopback 擷取被控端系統音訊，透過 48 kHz 立體聲 Opus（20 ms 幀長、支援 `48k 省流`／`64k 平衡`／`96k 高清` 即時切換）、400 ms 靜音閘門、In-Band FEC + PLC 封包遺失補償與自適應 Jitter Buffer 傳輸；外網採獨立加密 UDP 資料報（`TypeAudioDatagram` + 防重放）避免阻塞影像與操控，內建深色現代化彈出音量滑桿與音質切換面板。
+- **雙通道優先排程與長時穩定 P2P**：`ReliableUdpStream` 與 `SecureChannel` 實作控制通道／影像通道／音訊通道隔離、選擇性確認（SACK）、RFC 6298 SRTT/RTO 估算與 Token Bucket 節流；高畫質滿載或 1%–3% 掉包環境下鍵鼠操控依然跟手，`P2PPathMonitor` 支援網卡斷線無縫路徑切換與長時不中斷監控（Signaling 協調票證過期不中斷健康直連通道）。
 - **免帳號公私鑰身分與端對端加密**：無須註冊 Email 或雲端帳號；首次啟動以 Windows **DPAPI** 保護本機 **ECDSA P-256** 裝置金鑰，每次連線以 **ECDH P-256 + HKDF + AES-256-GCM** 動態協商獨立會話金鑰，並提供 **6 位數安全確認碼（SAS）** 供雙方口頭核對以防範中間人攻擊（MITM）。
 - **專為 Windows 10/11 深度打造**：完整支援繁體中文／日文輸入法（IME）狀態與候選字游標位置同步、多螢幕一鍵切換、全螢幕、雙向剪貼簿同步、熱鍵穿透（`Alt+Tab`、`Win` 鍵）、無人值守總開關、可信裝置管理、管理員權限重新啟動（操作 UAC 視窗）與多實例 `--profile` 隔離。
 - **自動版本相容檢查**：內建伺服器版本政策檢查（`GET /api/version` 與 `HTTP 426 Upgrade Required`），新版本發布或遇重大協定更新時主動顯示安全更新提醒視窗並提供經 HTTPS 驗證的官方下載連結。
@@ -102,7 +103,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build-installer.
 
 ## 安全架構說明
 
-1. **端對端加密（E2EE）**：連線握手採 **ECDH P-256** 臨時密鑰交換並以 **HKDF-SHA256** 衍生獨立雙向金鑰（控制通道與影像通道分離金鑰），所有影格與輸入指令皆以 **AES-256-GCM**（12-byte Nonce + 16-byte Tag）認證加密並防範重放攻擊。
+1. **端對端加密（E2EE）**：連線握手採 **ECDH P-256** 臨時密鑰交換並以 **HKDF-SHA256** 衍生獨立雙向金鑰（控制通道、影像通道與音訊通道各自獨立金鑰），所有影格、音訊封包與輸入指令皆以 **AES-256-GCM**（12-byte Nonce + 16-byte Tag）認證加密並防範重放攻擊。
 2. **6 位數安全確認碼（SAS）**：由雙方會話握手轉錄（Transcript）雜湊衍生，確保連線未被中間人替換公鑰；關閉工作階段即銷毀臨時金鑰。
 3. **本機身分與憑據保護**：裝置 ECDSA P-256 私鑰與本機設定受 Windows **DPAPI (`ProtectedData`)** 綁定保護；無人值守固定密碼以隨機鹽值 + **PBKDF2-SHA256** 儲存並採挑戰-回應驗證，絕不明文傳輸。
 4. **DNS 防污染**：`SignalingClient` 內建系統 DNS 與 Cloudflare DoH（`1.1.1.1` / `1.0.0.1`）雙路徑防 DNS Sinkhole 機制，並全程強制 HTTPS / WSS TLS 驗證。
@@ -120,24 +121,30 @@ RemoteDesk/
 │   └── build-installer.ps1         # Release 發布與 MSI / Setup.exe 建置腳本
 ├── src/
 │   ├── RemoteDesk/                 # 主程式（.NET 9 WinForms, x64）
+│   │   ├── Audio/                  # WASAPI Loopback 擷取／播放、Opus 編解碼、重取樣與自適應 Jitter Buffer
 │   │   ├── Common/                 # 設定、協定、SecureChannel、Lz4Codec、MfVideoCodec、裝置身分與自適應解析度
-│   │   ├── Controls/               # 深色主題自繪卡片與向量圖示元件
+│   │   ├── Controls/               # 深色主題自繪卡片、現代化音量滑桿彈出面板（AudioControlPopup）與向量圖示
 │   │   ├── Host/                   # 被控端（DXGI 擷取、FrameEncoder、輸入注入、IME 與存取核准）
 │   │   ├── Native/                 # Win32 P/Invoke（Input、IME、DWM / DXGI）
 │   │   ├── Net/                    # LAN 探索、SignalingClient (DoH/WSS)、Multi-NIC/STUN、ICE、ReliableUdpStream、P2PPathMonitor
 │   │   ├── Viewer/                 # 控制端（DesktopCanvas、FrameDecoder、KeyboardHook、IME 同步）
 │   │   ├── MainForm.cs             # 主介面、在線狀態、系統匣與版本更新提醒視窗
 │   │   ├── ConnectionHistoryForm.cs# 連線紀錄檢視
-│   │   ├── SettingsForm.cs         # 本機設定、無人值守、畫質模式、VPN 策略與「關於本機」版本資訊
+│   │   ├── SettingsForm.cs         # 本機設定、無人值守、畫質模式、音訊傳輸、VPN 策略與「關於本機」版本資訊
 │   │   └── Program.cs              # 程式進入點與 CLI 參數處理
 │   └── RemoteDesk.Installer/       # 獨立圖形化安裝程式引擎專案
 └── tests/
-    └── RemoteDesk.Tests/           # xUnit 自動化單元與回歸測試（協定、加密、編解碼、雙通道 SACK、ICE 與 UI）
+    └── RemoteDesk.Tests/           # xUnit 自動化單元與回歸測試（協定、加密、音訊串流、編解碼、雙通道 SACK、ICE 與 UI）
 ```
 
 ---
 
 ## 版本更新紀錄
+
+### v2.2.0
+- **低延遲系統音效串流模組**：導入 WASAPI Loopback 系統音訊擷取與播放、純託管 Opus（`Concentus` 48 kHz Stereo、20 ms 幀長、In-Band FEC + PLC）、400 ms 靜音閘門（無聲零頻寬消耗）與自適應 Jitter Buffer；外網採用獨立 AES-256-GCM 加密 UDP 資料報（`TypeAudioDatagram` + 防重放視窗）絕不阻塞影像與鍵鼠操作，區網自動相容 TCP 傳輸，並於「設定」新增音訊預設選項（開啟音效、位元率、自動靜音等）。
+- **現代化深色音效控制彈出面板**：控制端頂部工具列新增自繪 `AudioControlPopup` 面板，提供流暢音量滑桿（0–100%）、分段膠囊式 Opus 位元率切換（`48k 省流`／`64k 平衡`／`96k 高清`）、啟用／停用與靜音開關及 Windows 11 圓角外觀。
+- **修復外網 15 分鐘自動斷線問題**：修正跨外網 P2P 連線於 Signaling 協調工作階段 15 分鐘 TTL 到期時被誤判為對端關閉而強制斷線的問題；健康直連通道現會自動切換為純 P2P 監控持續穩定運作，同時完整保留對端主動結束與伺服器政策強制斷線之即時處理與自訂訊息顯示。
 
 ### v2.1.0
 - **媒體管線與 60 FPS 流暢度重構**：新增 Media Foundation 硬體視訊編解碼（`MfVideoCodec`）、LZ4 零配置壓縮（`Lz4Codec`）、SIMD 解碼與 Direct3D SwapChain 繪製解耦；LAN 1080p60 達 `59.8 FPS`（0 GC、E2E P50 延遲 `-67.1%`），WAN 20M 提升 `4.3×`，閒置 CPU 降低 `80%`。

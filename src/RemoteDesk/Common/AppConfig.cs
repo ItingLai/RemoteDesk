@@ -29,6 +29,8 @@ internal sealed class HostConfig
     public bool HostEnabled { get; set; } = true;
     /// <summary>連線時是否同步剪貼簿。</summary>
     public bool AllowClipboard { get; set; } = true;
+    /// <summary>被控時是否允許擷取並傳輸本機系統音效 (WASAPI Loopback)。</summary>
+    public bool AllowAudio { get; set; } = true;
     /// <summary>VPN 虛擬網卡納入 P2P 候選端點之策略（Auto / Include / Exclude）。</summary>
     public VpnCandidatePolicy VpnCandidatePolicy { get; set; } = VpnCandidatePolicy.Auto;
 
@@ -119,6 +121,12 @@ internal sealed class ViewerConfig
     public ResolutionMode ResolutionMode { get; set; } = ResolutionMode.Auto;
     public bool FitToWindow { get; set; } = true;
     public bool SyncClipboard { get; set; } = true;
+    /// <summary>控制遠端電腦時是否預設開啟遠端音效播放。</summary>
+    public bool EnableAudio { get; set; } = true;
+    /// <summary>遠端音效目標位元率 (kbps，預設 64 kbps；可選 48 / 64 / 96)。</summary>
+    public int AudioBitrateKbps { get; set; } = 64;
+    /// <summary>本機遠端音效播放音量百分比 (0..100)。</summary>
+    public int AudioVolumePercent { get; set; } = 100;
     public string ViewerId { get; set; } = "";
     public string ThemeMode { get; set; } = "Dark";      // Dark / Light / System (規格 2.2)
     public string Language { get; set; } = "zh-TW";      // 規格 6.2

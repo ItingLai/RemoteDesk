@@ -39,6 +39,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
     private DateTime _lastSessionCheckUtc;
     private DateTime _lastPathSwitchUtc;
     private DateTime _healthySinceUtc;
+    private readonly DateTime _monitorCreatedAtUtc;
 
     private int _heartbeatTimeoutCount;
     private int _consecutiveHeartbeatTimeouts;
@@ -48,6 +49,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
     private volatile bool _closedNormally;
     private volatile bool _isRecovering;
     private volatile bool _permanentFailureRaised;
+    private volatile bool _signalingSessionDetached;
     private bool _disposed;
 
     // 滑動視窗封包遺失率／重傳率基準快照
@@ -97,6 +99,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
         _lastSessionCheckUtc = now;
         _lastPathSwitchUtc = DateTime.MinValue;
         _healthySinceUtc = now;
+        _monitorCreatedAtUtc = now;
         _baselineRttMs = _stream.CurrentSrttMs;
         _lastPacketsSentSnap = _stream.TotalPacketsSent;
         _lastUniqueLostSnap = _stream.UniquePacketsLost;
@@ -132,6 +135,33 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
 
     public bool IsClosedNormally => _closedNormally;
     public bool IsRecovering => _isRecovering;
+    internal bool IsSignalingSessionDetached => _signalingSessionDetached;
+
+    private bool IsSignalingTtlExpiry(string? errorDetail, DateTime now)
+    {
+        if (!string.IsNullOrEmpty(errorDetail))
+        {
+            // 對端主動結束、撤銷，或伺服器政策／收費限時強制中斷一律不得略過
+            if (errorDetail.Contains("ClosedByPeer", StringComparison.OrdinalIgnoreCase) ||
+                errorDetail.Contains("Revoked", StringComparison.OrdinalIgnoreCase) ||
+                SignalingClient.IsServerPolicyDisconnectReason(errorDetail))
+            {
+                return false;
+            }
+
+            if (errorDetail.Contains("(Expired)", StringComparison.OrdinalIgnoreCase) ||
+                errorDetail.Contains("(TTL Expired)", StringComparison.OrdinalIgnoreCase) ||
+                errorDetail.Contains("reason=Expired", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        // 相容未附帶 X-Session-End-Reason 之舊版 Signaling 伺服器：
+        // 若連線已穩定運行達 10 分鐘以上，單純的 Signaling Session 404 / X-Session-Active=false
+        // 視為協調工作階段 TTL 過期而非對端主動關閉，繼續維持已建立之直連 P2P 通道。
+        return (now - _monitorCreatedAtUtc).TotalMinutes >= 10.0;
+    }
 
     public void Start()
     {
@@ -208,7 +238,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
         }
 
         // 2. 定期或於可疑時檢查 Signaling Session 狀態與對端是否發起 path-recheck
-        bool shouldPollSignaling = _signaling != null && _context.SharedInbox != null &&
+        bool shouldPollSignaling = _signaling != null && _context.SharedInbox != null && !_signalingSessionDetached &&
             ((now - _lastSessionCheckUtc).TotalMilliseconds >= _options.SessionStatusCheckIntervalMs ||
              Volatile.Read(ref _consecutiveHeartbeatTimeouts) >= 1);
         if (shouldPollSignaling && _signaling != null && _context.SharedInbox != null)
@@ -217,21 +247,34 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
             var poll = await _context.SharedInbox.PollOnceAndAckDetailedAsync(_signaling, ct).ConfigureAwait(false);
             if (poll.Status == SignalingCallStatus.SessionExpired)
             {
-                MarkClosedNormally(P2PPathFailureType.PeerSessionTerminated, $"Signaling session expired: {poll.ErrorDetail}");
-                return GetMetrics();
+                if (IsSignalingTtlExpiry(poll.ErrorDetail, now) &&
+                    !_stream.RemoteCloseReceived &&
+                    _peerClosedPredicate?.Invoke() != true)
+                {
+                    _signalingSessionDetached = true;
+                    Log.Info($"[ICE/PathMonitor] Signaling 協調工作階段 TTL 已到期，但 P2P 直連通道仍維持連線，已切換為純 P2P 監控（不中斷工作階段；Attempt={_context.ConnectionAttemptId}, Session={_context.SessionId}, Detail={poll.ErrorDetail}）");
+                }
+                else
+                {
+                    MarkClosedNormally(P2PPathFailureType.PeerSessionTerminated, $"Signaling session expired: {poll.ErrorDetail}");
+                    return GetMetrics();
+                }
             }
 
-            int requestedEpoch = _context.SharedInbox.HighestRecoveryEpochRequested;
-            if (requestedEpoch > _lastHandledRemoteRecoveryEpoch)
+            if (!_signalingSessionDetached)
             {
-                _lastHandledRemoteRecoveryEpoch = requestedEpoch;
-                int requestedRound = _context.SharedInbox.HighestRecoveryRetryRound;
-                string reasonText = _context.SharedInbox.LatestRecoveryReason;
-                Log.Info($"[ICE/PathMonitor] Peer requested path recovery (Attempt={_context.ConnectionAttemptId}, Session={_context.SessionId}, RecoveryEpoch={requestedEpoch}, Round={requestedRound}, Reason={reasonText})");
-                if (_options.AutoReconnectOnPathFailure && !_closedNormally)
+                int requestedEpoch = _context.SharedInbox.HighestRecoveryEpochRequested;
+                if (requestedEpoch > _lastHandledRemoteRecoveryEpoch)
                 {
-                    await TryRecoverFromLoopAsync(ParseFailureReasonOrDefault(reasonText, P2PPathFailureType.HeartbeatTimeout), requestedEpoch, requestedRound, ct).ConfigureAwait(false);
-                    return GetMetrics();
+                    _lastHandledRemoteRecoveryEpoch = requestedEpoch;
+                    int requestedRound = _context.SharedInbox.HighestRecoveryRetryRound;
+                    string reasonText = _context.SharedInbox.LatestRecoveryReason;
+                    Log.Info($"[ICE/PathMonitor] Peer requested path recovery (Attempt={_context.ConnectionAttemptId}, Session={_context.SessionId}, RecoveryEpoch={requestedEpoch}, Round={requestedRound}, Reason={reasonText})");
+                    if (_options.AutoReconnectOnPathFailure && !_closedNormally)
+                    {
+                        await TryRecoverFromLoopAsync(ParseFailureReasonOrDefault(reasonText, P2PPathFailureType.HeartbeatTimeout), requestedEpoch, requestedRound, ct).ConfigureAwait(false);
+                        return GetMetrics();
+                    }
                 }
             }
         }
@@ -467,7 +510,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
             }
 
             // 若具 Signaling 通道且由本端主動發起恢復，通知對端進入路徑複檢並先拉取最新待處理候選/狀態（不重覆回送以免形成 echo 風暴）
-            if (_signaling != null)
+            if (_signaling != null && !_signalingSessionDetached)
             {
                 if (peerRequestedRecoveryEpoch <= 0)
                 {
@@ -494,24 +537,43 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
 
                     if (postRes.Status == SignalingCallStatus.SessionExpired)
                     {
-                        MarkClosedNormally(P2PPathFailureType.PeerSessionTerminated, $"Signaling session expired during path recovery: {postRes.ErrorDetail}");
-                        return CreateReport(false, oldEpoch, oldEpoch, P2PPathFailureType.PeerSessionTerminated, P2PReconnectionStep.None,
-                            oldPairId, oldPairId, oldLocalEp, oldRemoteEp, sw.Elapsed, "SessionExpired");
+                        if (IsSignalingTtlExpiry(postRes.ErrorDetail, _utcNow()))
+                        {
+                            _signalingSessionDetached = true;
+                            Log.Info($"[ICE/Reconnect] Signaling session TTL expired during path-recheck; continuing local P2P recovery (Session={_context.SessionId}, Detail={postRes.ErrorDetail})");
+                        }
+                        else
+                        {
+                            MarkClosedNormally(P2PPathFailureType.PeerSessionTerminated, $"Signaling session expired during path recovery: {postRes.ErrorDetail}");
+                            return CreateReport(false, oldEpoch, oldEpoch, P2PPathFailureType.PeerSessionTerminated, P2PReconnectionStep.None,
+                                oldPairId, oldPairId, oldLocalEp, oldRemoteEp, sw.Elapsed, "SessionExpired");
+                        }
                     }
                 }
 
-                if (_context.SharedInbox != null)
+                if (!_signalingSessionDetached && _context.SharedInbox != null)
                 {
                     var prePoll = await _context.SharedInbox.PollOnceAndAckDetailedAsync(_signaling, token).ConfigureAwait(false);
                     if (prePoll.Status == SignalingCallStatus.SessionExpired)
                     {
-                        MarkClosedNormally(P2PPathFailureType.PeerSessionTerminated, $"Signaling session expired during poll: {prePoll.ErrorDetail}");
-                        return CreateReport(false, oldEpoch, oldEpoch, P2PPathFailureType.PeerSessionTerminated, P2PReconnectionStep.None,
-                            oldPairId, oldPairId, oldLocalEp, oldRemoteEp, sw.Elapsed, "SessionExpired");
+                        if (IsSignalingTtlExpiry(prePoll.ErrorDetail, _utcNow()))
+                        {
+                            _signalingSessionDetached = true;
+                            Log.Info($"[ICE/Reconnect] Signaling session TTL expired during pre-recovery poll; continuing local P2P recovery (Session={_context.SessionId}, Detail={prePoll.ErrorDetail})");
+                        }
+                        else
+                        {
+                            MarkClosedNormally(P2PPathFailureType.PeerSessionTerminated, $"Signaling session expired during poll: {prePoll.ErrorDetail}");
+                            return CreateReport(false, oldEpoch, oldEpoch, P2PPathFailureType.PeerSessionTerminated, P2PReconnectionStep.None,
+                                oldPairId, oldPairId, oldLocalEp, oldRemoteEp, sw.Elapsed, "SessionExpired");
+                        }
                     }
-                    _lastHandledRemoteRecoveryEpoch = Math.Max(_lastHandledRemoteRecoveryEpoch, _context.SharedInbox.HighestRecoveryEpochRequested);
-                    if (_context.SharedInbox.HighestRecoveryRetryRound > targetRound)
-                        targetRound = _context.SharedInbox.HighestRecoveryRetryRound;
+                    else
+                    {
+                        _lastHandledRemoteRecoveryEpoch = Math.Max(_lastHandledRemoteRecoveryEpoch, _context.SharedInbox.HighestRecoveryEpochRequested);
+                        if (_context.SharedInbox.HighestRecoveryRetryRound > targetRound)
+                            targetRound = _context.SharedInbox.HighestRecoveryRetryRound;
+                    }
                 }
             }
 
@@ -881,7 +943,7 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
             }
 
             IReadOnlyList<IceCandidate> remoteCandidates = _context.GetKnownRemoteCandidatesSnapshot();
-            if (_signaling != null && _context.SharedInbox != null)
+            if (_signaling != null && _context.SharedInbox != null && !_signalingSessionDetached)
             {
                 var pubOutcome = await P2PRetryCoordinator.PublishRoundCandidatesAsync(
                     _signaling,
@@ -897,39 +959,58 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
 
                 if (pubOutcome.WorstStatus == SignalingCallStatus.SessionExpired)
                 {
-                    MarkClosedNormally(P2PPathFailureType.PeerSessionTerminated, pubOutcome.Detail);
-                    return null;
+                    if (IsSignalingTtlExpiry(pubOutcome.Detail, _utcNow()))
+                    {
+                        _signalingSessionDetached = true;
+                        Log.Info($"[ICE/Reconnect] Signaling session TTL expired during Step 3 publish; falling back to known remote candidates (Session={_context.SessionId}, Detail={pubOutcome.Detail})");
+                    }
+                    else
+                    {
+                        MarkClosedNormally(P2PPathFailureType.PeerSessionTerminated, pubOutcome.Detail);
+                        return null;
+                    }
                 }
 
-                var waitOutcome = await P2PRetryCoordinator.WaitForRoundRemoteCandidatesAsync(
-                    _signaling,
-                    _context.SharedInbox,
-                    round,
-                    _options.Step3ExchangeTimeoutMs,
-                    100,
-                    pubOutcome,
-                    ct,
-                    allowEarlyPriorFallback: true).ConfigureAwait(false);
-
-                if (waitOutcome.WorstStatus == SignalingCallStatus.SessionExpired)
+                if (!_signalingSessionDetached)
                 {
-                    MarkClosedNormally(P2PPathFailureType.PeerSessionTerminated, waitOutcome.Detail);
-                    return null;
-                }
+                    var waitOutcome = await P2PRetryCoordinator.WaitForRoundRemoteCandidatesAsync(
+                        _signaling,
+                        _context.SharedInbox,
+                        round,
+                        _options.Step3ExchangeTimeoutMs,
+                        100,
+                        pubOutcome,
+                        ct,
+                        allowEarlyPriorFallback: true).ConfigureAwait(false);
 
-                remoteCandidates = _context.SharedInbox.GetEffectiveRemoteCandidates(round, allowFallbackToOlderRounds: true);
+                    if (waitOutcome.WorstStatus == SignalingCallStatus.SessionExpired)
+                    {
+                        if (IsSignalingTtlExpiry(waitOutcome.Detail, _utcNow()))
+                        {
+                            _signalingSessionDetached = true;
+                            Log.Info($"[ICE/Reconnect] Signaling session TTL expired during Step 3 wait; falling back to known remote candidates (Session={_context.SessionId}, Detail={waitOutcome.Detail})");
+                        }
+                        else
+                        {
+                            MarkClosedNormally(P2PPathFailureType.PeerSessionTerminated, waitOutcome.Detail);
+                            return null;
+                        }
+                    }
+
+                    remoteCandidates = _context.SharedInbox.GetEffectiveRemoteCandidates(round, allowFallbackToOlderRounds: true);
+                }
             }
 
             if (remoteCandidates.Count == 0)
                 return null;
 
             var connOpts = BuildCheckOptions(_options.Step4CheckTimeoutMs, maxAttempts: 5);
-            if (_signaling != null && _context.SharedInbox != null)
+            if (_signaling != null && _context.SharedInbox != null && !_signalingSessionDetached)
             {
                 connOpts.IsRemoteExchangeCompleteProvider = () => _context.SharedInbox.IsRoundDone(round);
                 connOpts.IncrementalRemoteCandidatePollProvider = async pollCt =>
                 {
-                    if (_context.SharedInbox.IsRoundDone(round))
+                    if (_signalingSessionDetached || _context.SharedInbox.IsRoundDone(round))
                         return Array.Empty<IceCandidate>();
                     var poll = await _context.SharedInbox.PollOnceAndAckDetailedAsync(_signaling, pollCt).ConfigureAwait(false);
                     if (poll.Status == SignalingCallStatus.SessionExpired)

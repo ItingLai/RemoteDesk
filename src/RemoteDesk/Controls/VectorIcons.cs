@@ -265,6 +265,49 @@ public static class VectorIcons
     }
 
     /// <summary>
+    /// 繪製靜音喇叭圖標 (Muted Speaker)
+    /// </summary>
+    public static void DrawAudioMuted(Graphics g, Rectangle bounds, Color color)
+    {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float x = bounds.X + 1.5f;
+        float cy = bounds.Y + bounds.Height / 2f;
+
+        using var brush = new SolidBrush(color);
+        using var pen = new Pen(color, 1.7f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+
+        var pts = new PointF[]
+        {
+            new(x, cy - 3f),
+            new(x + 3.5f, cy - 3f),
+            new(x + 8f, cy - 6.5f),
+            new(x + 8f, cy + 6.5f),
+            new(x + 3.5f, cy + 3f),
+            new(x, cy + 3f)
+        };
+        g.FillPolygon(brush, pts);
+
+        // 靜音斜叉 X
+        float cx = x + 12f;
+        g.DrawLine(pen, cx - 2.5f, cy - 2.5f, cx + 2.5f, cy + 2.5f);
+        g.DrawLine(pen, cx + 2.5f, cy - 2.5f, cx - 2.5f, cy + 2.5f);
+    }
+
+    /// <summary>
+    /// 建立音訊喇叭／靜音點陣圖 (含透明背景)
+    /// </summary>
+    public static Bitmap CreateAudioBitmap(int width, int height, Color color, bool muted)
+    {
+        var bmp = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        if (muted) DrawAudioMuted(g, new Rectangle(0, 0, width, height), color);
+        else DrawAudio(g, new Rectangle(0, 0, width, height), color);
+        return bmp;
+    }
+
+    /// <summary>
     /// 繪製網路地球圖標 (Network Globe)
     /// </summary>
     public static void DrawNetwork(Graphics g, Rectangle bounds, Color color)

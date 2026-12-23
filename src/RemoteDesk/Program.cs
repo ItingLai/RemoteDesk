@@ -160,7 +160,7 @@ internal static class Program
             return 0;
         }
 
-        string appVersion = typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "2.1.0";
+        string appVersion = typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "2.2.0";
         Log.Info($"[Startup] 已取得單一主程式實例鎖 (Version={appVersion}, Headless={isHeadless}, Profile={profile ?? "default"}, DeviceId={initialHostCfg.DeviceId}, Mutex={singleInstance.MutexName})。");
 
         if (isHeadless)

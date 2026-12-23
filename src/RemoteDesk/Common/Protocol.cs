@@ -33,6 +33,7 @@ internal enum HostMsg : byte
     StreamConfig = 0x0C,
     StreamTelemetry = 0x0D,
     VideoCodecFrame = 0x0E,
+    AudioPacket = 0x0F,
 }
 
 /// <summary>檢視端 → 主機訊息。</summary>
@@ -58,6 +59,7 @@ internal enum ViewerMsg : byte
     StreamConfigAck = 0x52,
     ViewerTelemetry = 0x53,
     CodecCapabilities = 0x54,
+    AudioControl = 0x55,
 }
 
 internal enum MouseButtonId : byte { Left = 0, Right = 1, Middle = 2, X1 = 3, X2 = 4 }
@@ -87,6 +89,15 @@ internal enum ProtocolCapabilities : uint
     VideoH264 = 1 << 3,
     VideoHevc = 1 << 4,
     TileLz4 = 1 << 5,
+    AudioOpus = 1 << 6,
+}
+
+[Flags]
+internal enum AudioPacketFlags : byte
+{
+    None = 0,
+    HasFec = 1 << 0,
+    ResetStream = 1 << 1,
 }
 
 /// <summary>HostSession 執行期採用的 FrameAck 模式（握手時決定，互不混合）。</summary>
@@ -585,6 +596,62 @@ internal static class MessageCodec
 
     public static ProtocolCapabilities ReadCodecCapabilities(ref PacketReader r) =>
         (ProtocolCapabilities)r.U32();
+
+    public static byte[] AudioControl(bool enabled, int targetBitrateBps) =>
+        new PacketWriter((byte)ViewerMsg.AudioControl, 8)
+            .Bool(enabled)
+            .I32(targetBitrateBps)
+            .ToArray();
+
+    public static (bool Enabled, int TargetBitrateBps) ReadAudioControl(ref PacketReader r)
+    {
+        bool enabled = r.Bool();
+        int bitrate = r.Remaining >= 4 ? r.I32() : 64_000;
+        return (enabled, bitrate);
+    }
+
+    public static int WriteAudioPacket(
+        Span<byte> destination,
+        uint seq,
+        uint timestampMs,
+        AudioPacketFlags flags,
+        ReadOnlySpan<byte> opusPayload)
+    {
+        int totalLen = 1 + 4 + 4 + 1 + 1 + 2 + opusPayload.Length;
+        destination[0] = (byte)HostMsg.AudioPacket;
+        BinaryPrimitives.WriteUInt32LittleEndian(destination[1..], seq);
+        BinaryPrimitives.WriteUInt32LittleEndian(destination[5..], timestampMs);
+        destination[9] = (byte)flags;
+        destination[10] = 1; // Codec: 1 = Opus 48kHz Stereo 20ms
+        BinaryPrimitives.WriteUInt16LittleEndian(destination[11..], (ushort)opusPayload.Length);
+        opusPayload.CopyTo(destination[13..]);
+        return totalLen;
+    }
+
+    public static bool TryReadAudioPacket(
+        ReadOnlySpan<byte> payload,
+        out uint seq,
+        out uint timestampMs,
+        out AudioPacketFlags flags,
+        out byte codec,
+        out ReadOnlySpan<byte> opusPayload)
+    {
+        seq = 0;
+        timestampMs = 0;
+        flags = AudioPacketFlags.None;
+        codec = 0;
+        opusPayload = default;
+        if (payload.Length < 12) return false;
+
+        seq = BinaryPrimitives.ReadUInt32LittleEndian(payload[0..4]);
+        timestampMs = BinaryPrimitives.ReadUInt32LittleEndian(payload[4..8]);
+        flags = (AudioPacketFlags)payload[8];
+        codec = payload[9];
+        int dataLen = BinaryPrimitives.ReadUInt16LittleEndian(payload[10..12]);
+        if (dataLen < 0 || 12 + dataLen > payload.Length) return false;
+        opusPayload = payload.Slice(12, dataLen);
+        return true;
+    }
 
     public static (IMemoryOwner<byte> Owner, int Length) MonitorListRent(IReadOnlyList<MonitorInfo> monitors, string selected)
     {

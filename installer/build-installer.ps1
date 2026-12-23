@@ -1,4 +1,4 @@
-# =============================================================================
+﻿# =============================================================================
 # RemoteDesk WiX Toolset + Burn Bootstrapper 自動化打包發布指令碼
 # 部署策略：Framework-dependent Deployment (.NET 9 Desktop Runtime x64 線上下載)
 # =============================================================================
@@ -60,6 +60,9 @@ Write-Host "[5/5] 使用 WiX Burn 建置 RemoteDeskSetup.exe..." -ForegroundColo
 $setupOut = "$distDir/RemoteDeskSetup.exe"
 wix build "$PSScriptRoot/Bundle.wxs" -arch x64 -ext WixToolset.BootstrapperApplications.wixext -ext WixToolset.Netfx.wixext -o $setupOut
 Write-Host "  -> Bootstrapper 建置完成: $setupOut ($( (Get-Item $setupOut).Length ) bytes)" -ForegroundColor Green
+
+# 清理 WiX 除錯符號，保持 dist/ 僅保留正式發佈安裝檔
+Remove-Item "$distDir/*.wixpdb" -Force -ErrorAction SilentlyContinue
 
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host "  打包完成！產出檔案清單：" -ForegroundColor Green

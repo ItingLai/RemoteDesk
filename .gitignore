@@ -11,6 +11,7 @@ publish/
 
 ## Build & Release Artifacts
 dist/
+deploy/
 *.cab
 *.wixpdb
 installer/cache/

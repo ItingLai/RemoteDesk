@@ -4,6 +4,8 @@
 
 RemoteDesk 採用 **「LAN 區網 TCP 直連 ＋ WAN 純 P2P IPv4 UDP 穿透」** 雙模自動路由架構：輸入對方 9 位數裝置 ID 即可自動判斷同區網高速直連或跨外網 P2P 穿透，所有桌面畫面、系統音效與鍵鼠輸入均於控制端與被控端之間以 **AES-256-GCM 端對端加密**點對點直傳，絕不經第三方伺服器中繼。
 
+> **官方網站（Official Website）**：[https://remotedesk.ink](https://remotedesk.ink)
+>
 > **最新版本下載**：前往 [GitHub Releases](https://github.com/ItingLai/RemoteDesk/releases/latest) 下載 **`RemoteDeskSetup.exe`**（推薦，自動安裝 .NET 9 Desktop Runtime）或 **`RemoteDesk.msi`**。
 
 ---

@@ -415,28 +415,44 @@ internal static class UdpHolePuncher
         byte[]? iceAuthKey = null)
     {
         int effectiveTotal = Math.Max(800, timeoutMs);
-        int stunTimeout = gatheringOptions?.StunTimeoutMs ?? Math.Min(1500, Math.Max(450, effectiveTotal / 5));
+        int stunTimeout = gatheringOptions?.StunTimeoutMs ?? Math.Min(900, Math.Max(350, effectiveTotal / 6));
+        int round1CheckMs = Math.Clamp((int)(effectiveTotal * 0.22), 700, 3400);
+
+        var effectiveConnOpts = connectivityOptions ?? new IceConnectivityOptions
+        {
+            CheckTimeoutMs = round1CheckMs,
+            PacingIntervalMs = 5,
+            MaxAttemptsPerPair = 6,
+            RetryIntervalsMs = new[] { 25, 25, 25, 100, 200, 350 },
+            SelectionGraceWindowMs = 35,
+            NominationTimeoutMs = 1200,
+            IncrementalPollIntervalMs = 45,
+            PacMinimumCheckWaitMs = 50,
+            IceAuthKey = iceAuthKey
+        };
 
         return new P2PRetryOptions
         {
             TotalTimeoutMs = effectiveTotal,
             MaxRetryRounds = 3,
             StunTimeoutMs = stunTimeout,
-            Round2StunTimeoutMs = Math.Max(stunTimeout, Math.Min(2400, effectiveTotal / 4)),
+            Round2StunTimeoutMs = Math.Max(stunTimeout, Math.Min(2000, effectiveTotal / 4)),
             Round1ExchangeTimeoutMs = Math.Clamp((int)(effectiveTotal * 0.35), 900, 5000),
-            Round1CheckTimeoutMs = Math.Clamp((int)(effectiveTotal * 0.22), 700, 3400),
+            Round1CheckTimeoutMs = round1CheckMs,
             Round2ExchangeTimeoutMs = Math.Clamp((int)(effectiveTotal * 0.25), 800, 3600),
             Round2CheckTimeoutMs = Math.Clamp((int)(effectiveTotal * 0.30), 900, 4500),
             Round3ExchangeTimeoutMs = Math.Clamp((int)(effectiveTotal * 0.22), 700, 3400),
             Round3CheckTimeoutMs = Math.Clamp((int)(effectiveTotal * 0.35), 1000, 5500),
+            ExchangePollIntervalMs = 25,
+            PacMinimumCheckWaitMs = 50,
             GatheringOptions = gatheringOptions ?? new IceGatheringOptions
             {
                 StunTimeoutMs = stunTimeout,
                 IncludeLoopbackFallback = true
             },
-            ConnectivityOptions = connectivityOptions,
+            ConnectivityOptions = effectiveConnOpts,
             RetainStandbyBindingsForMonitoring = retainStandbyBindingsForMonitoring,
-            IceAuthKey = iceAuthKey ?? connectivityOptions?.IceAuthKey
+            IceAuthKey = iceAuthKey ?? effectiveConnOpts.IceAuthKey
         };
     }
 }

@@ -117,6 +117,8 @@ internal sealed class SecureChannel : IDisposable
     private int _priorityWaiters;
     private int _pendingLowPriority;
     private readonly QueueWaitWindowTracker _queueWaitTracker = new();
+    private readonly object _lowPriorityAgeLock = new();
+    private readonly List<long> _lowPriorityEnqueueTimestamps = new();
     private long _lastWriteDurationUs;
     private readonly object _throughputLock = new();
     private readonly long[] _bucketBytes = new long[8];
@@ -164,11 +166,28 @@ internal sealed class SecureChannel : IDisposable
     public byte[] Transcript { get; }
     public string VerificationCode => Crypto.VerificationCode(Transcript);
     public bool IsDualLaneActive => _dualLaneActive;
+    public ProtocolCapabilities NegotiatedCapabilities { get; }
+    public bool SupportsUdpFec => (NegotiatedCapabilities & ProtocolCapabilities.UdpFec) != 0;
+    public bool SupportsAdaptiveLossTransport => (NegotiatedCapabilities & ProtocolCapabilities.AdaptiveLossTransport) != 0;
+    public bool SupportsFastNackAndFrameBoundary => (NegotiatedCapabilities & ProtocolCapabilities.FastNackAndFrameBoundary) != 0;
+    public bool SupportsHybridSharpTiles => (NegotiatedCapabilities & ProtocolCapabilities.HybridSharpTiles) != 0;
+    public bool SupportsColorBt709Synced => (NegotiatedCapabilities & ProtocolCapabilities.ColorBt709Synced) != 0;
     public bool SupportsUnreliableAudioDatagram => _audioTransport != null;
     public long AudioDatagramsDroppedAuthOrReplay => Interlocked.Read(ref _audioDatagramsDroppedAuthOrReplay);
     public long BytesSent;
     public long BytesReceived;
     public int PendingLowPriorityCount => Volatile.Read(ref _pendingLowPriority);
+    public double OldestPendingLowPriorityAgeMs
+    {
+        get
+        {
+            lock (_lowPriorityAgeLock)
+            {
+                if (_lowPriorityEnqueueTimestamps.Count == 0) return 0.0;
+                return Math.Max(0.0, System.Diagnostics.Stopwatch.GetElapsedTime(_lowPriorityEnqueueTimestamps[0]).TotalMilliseconds);
+            }
+        }
+    }
     public int HighPriorityWaiters => Volatile.Read(ref _priorityWaiters);
     public float LastQueueWaitMs => _queueWaitTracker.GetFreshLastMs();
     public float LastWriteDurationMs => (float)(Interlocked.Read(ref _lastWriteDurationUs) / 1000.0);
@@ -226,10 +245,12 @@ internal sealed class SecureChannel : IDisposable
         byte[]? recvKeyLane0,
         byte[] sendKeyAudio,
         byte[] recvKeyAudio,
-        byte[] transcript)
+        byte[] transcript,
+        ProtocolCapabilities negotiatedCapabilities)
     {
         _stream = stream;
         _trackWriteWait = stream is not RemoteDesk.Net.ReliableUdpStream;
+        NegotiatedCapabilities = negotiatedCapabilities;
         _sendAes = new AesGcm(sendKey, TagSize);
         _recvAes = new AesGcm(recvKey, TagSize);
         _sendAesAudio = new AesGcm(sendKeyAudio, TagSize);
@@ -248,6 +269,10 @@ internal sealed class SecureChannel : IDisposable
             _dualLaneActive = true;
             _sendAesLane0 = new AesGcm(sendKeyLane0, TagSize);
             _recvAesLane0 = new AesGcm(recvKeyLane0, TagSize);
+            if (stream is RemoteDesk.Net.ReliableUdpStream udpStream)
+            {
+                udpStream.ConfigureNegotiatedCapabilities(negotiatedCapabilities);
+            }
             _pumpCts = new CancellationTokenSource();
             _pendingLane0 = new ConcurrentQueue<(byte[] Buffer, int Length)>();
             _pendingLane1 = new ConcurrentQueue<(byte[] Buffer, int Length)>();
@@ -467,8 +492,32 @@ internal sealed class SecureChannel : IDisposable
     }
 
     // ---------------- 加密訊息 ----------------
+    private long TrackLowPriorityEnter()
+    {
+        long ts = System.Diagnostics.Stopwatch.GetTimestamp();
+        lock (_lowPriorityAgeLock) _lowPriorityEnqueueTimestamps.Add(ts);
+        Interlocked.Increment(ref _pendingLowPriority);
+        return ts;
+    }
+
+    private void TrackLowPriorityExit(long ts)
+    {
+        lock (_lowPriorityAgeLock) _lowPriorityEnqueueTimestamps.Remove(ts);
+        Interlocked.Decrement(ref _pendingLowPriority);
+    }
+
+    public Task SendFrameEpochSkipAsync(uint minValidFrameSeq, uint newKeyframeSeq, CancellationToken ct = default)
+    {
+        var (owner, len) = MessageCodec.FrameEpochSkipRent(minValidFrameSeq, newKeyframeSeq);
+        return SendAsync(owner, len, highPriority: false, ct);
+    }
+
     public async Task SendAsync(ReadOnlyMemory<byte> plain, bool highPriority = false, CancellationToken ct = default)
     {
+        // FrameEpochSkip 必須嚴格走 Lane 1 與視訊影格保序，禁止經 Lane 0 超車舊未送出影格
+        if (highPriority && plain.Length == 9 && plain.Span[0] == (byte)HostMsg.FrameEpochSkip)
+            highPriority = false;
+
         EnterActiveOpOrThrow();
         try
         {
@@ -506,7 +555,7 @@ internal sealed class SecureChannel : IDisposable
                     {
                         long waitId = _queueWaitTracker.BeginWait(out long queueStart);
                         bool waitEnded = false;
-                        Interlocked.Increment(ref _pendingLowPriority);
+                        long ageTs = TrackLowPriorityEnter();
                         try
                         {
                             await _lane1SendLock.WaitAsync(opCt).ConfigureAwait(false);
@@ -539,7 +588,7 @@ internal sealed class SecureChannel : IDisposable
                         finally
                         {
                             if (!waitEnded) _queueWaitTracker.CancelWait(waitId);
-                            Interlocked.Decrement(ref _pendingLowPriority);
+                            TrackLowPriorityExit(ageTs);
                         }
                     }
                     return;
@@ -575,7 +624,7 @@ internal sealed class SecureChannel : IDisposable
                 {
                     long waitId = _queueWaitTracker.BeginWait(out long queueStart);
                     bool waitEnded = false;
-                    Interlocked.Increment(ref _pendingLowPriority);
+                    long ageTs = TrackLowPriorityEnter();
                     try
                     {
                         await _lowPriorityLock.WaitAsync(opCt).ConfigureAwait(false);
@@ -618,7 +667,7 @@ internal sealed class SecureChannel : IDisposable
                     finally
                     {
                         if (!waitEnded) _queueWaitTracker.CancelWait(waitId);
-                        Interlocked.Decrement(ref _pendingLowPriority);
+                        TrackLowPriorityExit(ageTs);
                     }
                 }
             }
@@ -1106,7 +1155,8 @@ internal sealed class SecureChannel : IDisposable
             ((IDualLaneTransport)stream).ActivateDualLaneTransport(enableSack: true);
         }
 
-        return (new SecureChannel(stream, c2s, s2c, c2sCtrl, s2cCtrl, c2sAudio, s2cAudio, transcript), hello);
+        ProtocolCapabilities negotiated = capabilities & hello.Capabilities;
+        return (new SecureChannel(stream, c2s, s2c, c2sCtrl, s2cCtrl, c2sAudio, s2cAudio, transcript, negotiated), hello);
     }
 
     /// <summary>主機：讀取 ClientHello，回覆 ServerHello 並建立加密通道。</summary>
@@ -1146,7 +1196,8 @@ internal sealed class SecureChannel : IDisposable
             ((IDualLaneTransport)stream).ActivateDualLaneTransport(enableSack: true);
         }
 
-        return (new SecureChannel(stream, s2c, c2s, s2cCtrl, c2sCtrl, s2cAudio, c2sAudio, transcript), ch);
+        ProtocolCapabilities negotiated = sh.Capabilities & ch.Capabilities;
+        return (new SecureChannel(stream, s2c, c2s, s2cCtrl, c2sCtrl, s2cAudio, c2sAudio, transcript, negotiated), ch);
     }
 
     public static void TuneSocket(Socket s)

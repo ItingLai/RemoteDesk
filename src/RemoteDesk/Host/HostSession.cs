@@ -78,6 +78,7 @@ internal sealed class HostSession : IDisposable
     public const int TelemetryWindowMs = 500;
     private const int MaxInflight = 2; // 基礎雙影格管線化 (Base Dual-Buffer Pipelining)，維持低延遲並可在高 RTT 健康的 BDP 條件下受控擴展
     private const int MaxDynamicInflight = 6; // 高 RTT (>80ms) 且無壅塞/無掉包/BDP 充裕時之動態視窗上限
+    private const int MaxStaleFrameAgeMs = 80; // WAN 反 HoL 跳幀閥值 (ms)
 
     private const uint CREATE_WAITABLE_TIMER_MANUAL_RESET = 0x00000001;
     private const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
@@ -115,7 +116,10 @@ internal sealed class HostSession : IDisposable
         IMemoryOwner<byte> Owner,
         int Length,
         bool IsPendingConfigKeyframe,
-        uint StreamConfigVersion);
+        uint StreamConfigVersion,
+        long EnqueuedAtMs = 0,
+        bool IsKeyFrame = false,
+        bool EmitEpochSkipBeforeSend = false);
 
     private readonly record struct PendingAudioPacket(byte[] Buffer, int Length);
 
@@ -221,7 +225,7 @@ internal sealed class HostSession : IDisposable
     private long _lastFrameAckReceivedAt;
     private float _lastFrameRttMs;
     private volatile int _quality = 70;
-    private volatile int _maxFps = 30;
+    private volatile int _maxFps = 60;
     private volatile bool _lossless = true;
     private volatile ResolutionMode _resolutionMode = ResolutionMode.Auto;
     private ResolutionMode? _requestedMode;
@@ -252,6 +256,9 @@ internal sealed class HostSession : IDisposable
     private double _asyncStallMsInWindow;
     private int _videoSendActive;
     private long _videoSendStartedTicks;
+    private int _forceEpochSkipKeyframe;
+    private long _frameEpochSkipCount;
+    internal long FrameEpochSkipCountForTest => Interlocked.Read(ref _frameEpochSkipCount);
 
     public bool IsPathRecovering => _pathRecovering;
     public int PathRecoveryCount => Volatile.Read(ref _pathRecoveryCount);
@@ -300,7 +307,7 @@ internal sealed class HostSession : IDisposable
             ? FrameAckMode.Sequence
             : FrameAckMode.Legacy;
         _peerSupportsAudioOpus = (hello.Capabilities & ProtocolCapabilities.AudioOpus) != 0;
-        _peerCodecCapabilities = hello.Capabilities & (ProtocolCapabilities.VideoH264 | ProtocolCapabilities.VideoHevc | ProtocolCapabilities.TileLz4);
+        _peerCodecCapabilities = hello.Capabilities & (ProtocolCapabilities.VideoH264 | ProtocolCapabilities.VideoHevc | ProtocolCapabilities.TileLz4 | ProtocolCapabilities.HybridSharpTiles | ProtocolCapabilities.ColorBt709Synced);
         _lastInboundActivityTicks = Stopwatch.GetTimestamp();
     }
 
@@ -836,6 +843,11 @@ internal sealed class HostSession : IDisposable
 
                 if (VideoFrameSendTransportForTest != null)
                 {
+                    if (frame.EmitEpochSkipBeforeSend && _ch.SupportsFastNackAndFrameBoundary)
+                    {
+                        VideoFrameSendTransportForTest(MessageCodec.FrameEpochSkip(frame.Seq, frame.Seq));
+                        Interlocked.Increment(ref _frameEpochSkipCount);
+                    }
                     byte[] copy = frame.Owner.Memory.Slice(0, frame.Length).ToArray();
                     frame.Owner.Dispose();
                     bool sentHook = VideoFrameSendTransportForTest(copy);
@@ -851,6 +863,12 @@ internal sealed class HostSession : IDisposable
                 Interlocked.Exchange(ref _videoSendStartedTicks, Stopwatch.GetTimestamp());
                 try
                 {
+                    if (frame.EmitEpochSkipBeforeSend && _ch.SupportsFastNackAndFrameBoundary)
+                    {
+                        var (skipOwner, skipLen) = MessageCodec.FrameEpochSkipRent(frame.Seq, frame.Seq);
+                        await _ch.SendAsync(skipOwner, skipLen, highPriority: false, _cts.Token).ConfigureAwait(false);
+                        Interlocked.Increment(ref _frameEpochSkipCount);
+                    }
                     await _ch.SendAsync(frame.Owner, frame.Length, highPriority: false, _cts.Token).ConfigureAwait(false);
                 }
                 finally
@@ -916,6 +934,32 @@ internal sealed class HostSession : IDisposable
                 while (_videoSendChannel.Reader.TryRead(out var item))
                 {
                     _videoSlotFreedEvent.Set();
+
+                    if (!item.IsPendingConfigKeyframe
+                        && !item.IsKeyFrame
+                        && item.EnqueuedAtMs > 0
+                        && (_ch.UnderlyingStream is ReliableUdpStream || _ch.PendingLowPriorityCount > 0))
+                    {
+                        double sendSrttMs = (_ch.UnderlyingStream is ReliableUdpStream udpSend && udpSend.CurrentSrttMs > 0)
+                            ? udpSend.CurrentSrttMs
+                            : Math.Max(0.0, GetLastFrameRttMs());
+                        long sendStaleDropMs = _ch.UnderlyingStream is ReliableUdpStream
+                            ? Math.Max(250L, (long)(sendSrttMs * 3.0) + 120L)
+                            : 160L;
+                        long queuedAgeMs = _clock.ElapsedMilliseconds - item.EnqueuedAtMs;
+                        if (queuedAgeMs > sendStaleDropMs)
+                        {
+                            RollbackUnqueuedFrameInflight(item.Seq, item.Generation);
+                            item.Owner.Dispose();
+                            Interlocked.Increment(ref _frameDropsTotal);
+                            Interlocked.Increment(ref _supersededFrameSendSkippedCount);
+                            Volatile.Write(ref _forceEpochSkipKeyframe, 1);
+                            _keyframeRequested = true;
+                            _ackEvent.Set();
+                            continue;
+                        }
+                    }
+
                     var sendSw = Stopwatch.StartNew();
                     bool isCfgKf = item.IsPendingConfigKeyframe && item.StreamConfigVersion == Volatile.Read(ref _latestConfigVersion);
                     if (isCfgKf)
@@ -946,6 +990,11 @@ internal sealed class HostSession : IDisposable
                         if (item.IsPendingConfigKeyframe)
                         {
                             Interlocked.CompareExchange(ref _configKeyframeSentForVersion, 0u, item.StreamConfigVersion);
+                        }
+                        else if (!item.IsKeyFrame)
+                        {
+                            Volatile.Write(ref _forceEpochSkipKeyframe, 1);
+                            _keyframeRequested = true;
                         }
                         continue;
                     }
@@ -1356,10 +1405,11 @@ internal sealed class HostSession : IDisposable
         int avgFrameSizeBytes,
         float estimatedBandwidthMbps)
     {
+        bool fecAbsorbedLoss = retransRatePercent <= 1.5f && arqFinalSuccessRatePercent >= 99.5f && rtoDelta == 0;
         if (rttMs < 25f
             || effectiveWaitMs >= 15f
             || sendQueuePending > 0
-            || udpLossRatePercent > 1.0f
+            || (!fecAbsorbedLoss && udpLossRatePercent > 1.0f)
             || retransRatePercent > 1.5f
             || rtoDelta > 0
             || arqFinalSuccessRatePercent < 99.0f
@@ -1481,6 +1531,7 @@ internal sealed class HostSession : IDisposable
         bool prevGotFrame = false;
         int hwEncW = 0, hwEncH = 0, hwEncFps = 0;
         int consecutiveLargeMotionFrames = 0;
+        long lastLargeMotionAtMs = 0;
         bool hwEncSlowFallback = false;
         double hwEncodeEmaMs = 0;
         int hwEncodeSamples = 0;
@@ -1554,6 +1605,7 @@ internal sealed class HostSession : IDisposable
             hwConsecutiveNoIdr = 0;
             hwForceNextKeyframe = false;
             consecutiveLargeMotionFrames = 0;
+            lastLargeMotionAtMs = 0;
             hwEncodeEmaMs = 0;
             hwEncodeSamples = 0;
             if (cap is DxgiCapturer dx)
@@ -1592,12 +1644,18 @@ internal sealed class HostSession : IDisposable
             configSentAt = _clock.ElapsedMilliseconds;
         }
 
-        uint ComputeTargetHwBitrateBps(int w, int h, int fps, int q, int qRed)
+        uint ComputeTargetHwBitrateBps(int w, int h, int fps, int q, int qRed, float estBwMbps)
         {
             int effQ = q >= 95 ? q : Math.Max(20, q - qRed);
             double pixelsPerSec = (double)w * h * Math.Clamp(fps, 15, 120);
             double bppFactor = 0.04 + (effQ / 100.0) * 0.14; // ~3 Mbps - 18 Mbps @ 1080p60
-            return (uint)Math.Clamp(pixelsPerSec * bppFactor, 800_000, 28_000_000);
+            double target = Math.Clamp(pixelsPerSec * bppFactor, 800_000, 28_000_000);
+            if (estBwMbps >= 1.5f)
+            {
+                // Leave ~15% headroom for FEC/ARQ/audio/control on constrained WAN links
+                target = Math.Min(target, Math.Max(800_000.0, estBwMbps * 850_000.0));
+            }
+            return (uint)target;
         }
 
         try
@@ -2001,6 +2059,7 @@ internal sealed class HostSession : IDisposable
                     {
                         hwEncSlowFallback = false;
                         consecutiveLargeMotionFrames = 0;
+            lastLargeMotionAtMs = 0;
                         hwEncodeSamples = 0;
                         hwEncodeEmaMs = 0;
                     }
@@ -2142,21 +2201,26 @@ internal sealed class HostSession : IDisposable
                 if (curInflight >= activeMaxInflight)
                 {
                     long latestSentAt = Math.Max(lastFrameAt, Volatile.Read(ref _asyncLastFrameSentAtMs));
-                    long waitLimit = 1200;
+                    double srttMs = (_ch.UnderlyingStream is ReliableUdpStream udpForWait && udpForWait.CurrentSrttMs > 0)
+                        ? udpForWait.CurrentSrttMs
+                        : Math.Max(0.0, GetLastFrameRttMs());
+                    long waitLimit = Math.Max(400L, (long)(srttMs * 3.0) + 150L);
                     if (now - latestSentAt > waitLimit)
                     {
                         dropsInWindow++;
                         Interlocked.Increment(ref _frameDropsTotal);
-                        if (now - _lastKeyframeSentAt >= 2500)
+                        if (now - _lastKeyframeSentAt >= 350)
                         {
                             Log.Warn($"[HostSession] 影格確認逾時 ({waitLimit}ms無回覆)，重置串流管線並請求關鍵影格 (Inflight={curInflight})");
                             _keyframeRequested = true;
                             _lastKeyframeSentAt = now;
+                            hwForceNextKeyframe = true;
                         }
                         else
                         {
-                            Log.Warn($"[HostSession] 影格確認逾時但處於關鍵影格冷卻中 ({now - _lastKeyframeSentAt}ms < 2500ms)，僅重置 Inflight 佇列");
+                            Log.Warn($"[HostSession] 影格確認逾時但處於關鍵影格冷卻中 ({now - _lastKeyframeSentAt}ms < 350ms)，僅重置 Inflight 佇列");
                         }
+                        Volatile.Write(ref _forceEpochSkipKeyframe, 1);
                         ResetInflightTracking("Timeout1200ms");
                     }
                     else
@@ -2172,6 +2236,25 @@ internal sealed class HostSession : IDisposable
                 bool needConfigKeyframe = waitingForConfigAck && curCfgKfSent != streamConfigVersion;
                 bool immediateSwitchFrame = (pendingSwitchKeyframe || needConfigKeyframe) && hasCapturedOnce;
                 bool isUdpTransport = _ch.UnderlyingStream is ReliableUdpStream;
+                if (!immediateSwitchFrame && !needConfigKeyframe && isUdpTransport && _ch.PendingLowPriorityCount > 0)
+                {
+                    double preCapSrttMs = (_ch.UnderlyingStream is ReliableUdpStream udpPre && udpPre.CurrentSrttMs > 0)
+                        ? udpPre.CurrentSrttMs
+                        : Math.Max(0.0, GetLastFrameRttMs());
+                    long preCapStaleMs = Math.Max(MaxStaleFrameAgeMs, (long)(preCapSrttMs * 1.6) + 20L);
+                    if (_ch.OldestPendingLowPriorityAgeMs > preCapStaleMs)
+                    {
+                        var ageWaitSw = Stopwatch.StartNew();
+                        _videoSlotFreedEvent.WaitOne(8);
+                        ageWaitSw.Stop();
+                        if (_ch.PendingLowPriorityCount > 0 && _ch.OldestPendingLowPriorityAgeMs > preCapStaleMs)
+                        {
+                            transportStallMsInWindow += ageWaitSw.Elapsed.TotalMilliseconds;
+                            captureNoUpdateInWindow++;
+                            continue;
+                        }
+                    }
+                }
                 long sendStartedTicks = Interlocked.Read(ref _videoSendStartedTicks);
                 bool tcpWriteBusy = !isUdpTransport && sendStartedTicks != 0 && Stopwatch.GetElapsedTime(sendStartedTicks).TotalMilliseconds >= 15.0;
                 if (!immediateSwitchFrame && !needConfigKeyframe && (_videoSendChannel.Reader.Count > 0 || tcpWriteBusy))
@@ -2217,7 +2300,7 @@ internal sealed class HostSession : IDisposable
                 bool got;
                 try
                 {
-                    int capTimeoutMs = isDxgiCap ? (immediateSwitchFrame ? 0 : Math.Min(intervalMs, 16)) : 0;
+                    int capTimeoutMs = isDxgiCap ? (immediateSwitchFrame ? 0 : Math.Min(intervalMs, 8)) : 0;
                     got = cap!.Capture(capTimeoutMs);
                     prevGotFrame = got;
                     capturesInWindow++;
@@ -2248,6 +2331,7 @@ internal sealed class HostSession : IDisposable
                 if (!hasCapturedOnce && !got)
                 {
                     consecutiveLargeMotionFrames = 0;
+            lastLargeMotionAtMs = 0;
                     captureNoUpdateInWindow++;
                     continue;
                 }
@@ -2265,21 +2349,27 @@ internal sealed class HostSession : IDisposable
                     pendingSwitchKeyframe = false;
                 }
 
+                var peerCaps = _peerCodecCapabilities;
+                bool peerHybridSharp = (peerCaps & ProtocolCapabilities.HybridSharpTiles) != 0;
                 enc!.Quality = _quality;
                 enc.CongestionQualityReduction = congestionQualityReduction;
                 enc.Lossless = _lossless;
-                enc.PreferLz4ForLossless = (_peerCodecCapabilities & ProtocolCapabilities.TileLz4) != 0;
-                if (_keyframeRequested)
+                enc.PreferLz4ForLossless = (peerCaps & ProtocolCapabilities.TileLz4) != 0;
+                enc.PreferHybridSharpTiles = peerHybridSharp;
+                enc.RefineDelayMs = peerHybridSharp ? 80 : 350;
+                if (_keyframeRequested || Volatile.Read(ref _forceEpochSkipKeyframe) != 0)
                 {
                     _keyframeRequested = false;
                     enc.RequestKeyframe();
                     forceKeyThisFrame = true;
+                    hwForceNextKeyframe = true;
                 }
 
                 // 閒置 DXGI 短路：無新畫面、無強制 Keyframe 且無待補送圖塊時直接略過 FrameEncoder.Encode（零配置）
                 if (!got)
                 {
                     consecutiveLargeMotionFrames = 0;
+            lastLargeMotionAtMs = 0;
                 }
                 if (!got && !forceKeyThisFrame && !(_lossless && enc.HasReadyRefine(now)))
                 {
@@ -2288,10 +2378,8 @@ internal sealed class HostSession : IDisposable
                 }
 
                 // 決定是否使用硬體 H.264 / HEVC 編碼器
-                var peerCaps = _peerCodecCapabilities;
                 bool allowHwCodec = EnableHardwareVideoCodec
                     && (peerCaps & (ProtocolCapabilities.VideoH264 | ProtocolCapabilities.VideoHevc)) != 0
-                    && !(_lossless && _quality >= 95)
                     && !hwEncFailed
                     && !hwEncSlowFallback
                     && enc.StreamWidth >= 64
@@ -2302,6 +2390,7 @@ internal sealed class HostSession : IDisposable
                 bool isPendingConfigKeyframe = ackedCfg < streamConfigVersion;
 
                 bool isLargeForHw = false;
+                bool isSceneCutForHw = false;
                 if (allowHwCodec && got)
                 {
                     if (cap is DxgiCapturer dxCur && dxCur.SkipCpuReadbackForGpuEncoder)
@@ -2318,16 +2407,21 @@ internal sealed class HostSession : IDisposable
                         {
                             long area = 0;
                             for (int i = 0; i < dl.Count; i++) area += (long)dl[i].Width * dl[i].Height;
-                            isLargeForHw = area >= (long)(cap.Width * cap.Height * 0.15);
+                            long totalCapPixels = (long)cap.Width * cap.Height;
+                            isLargeForHw = area >= (long)(totalCapPixels * 0.12);
+                            // 僅於靜止或低變動後突發 >= 60% 畫面切換時視為 Scene Cut，避免連續全螢幕動態播放期間每 1s 強塞 IDR
+                            isSceneCutForHw = area >= (long)(totalCapPixels * 0.60)
+                                && consecutiveLargeMotionFrames == 0
+                                && (lastLargeMotionAtMs == 0 || (now - lastLargeMotionAtMs >= 500));
                         }
                     }
                 }
                 consecutiveLargeMotionFrames = isLargeForHw ? (consecutiveLargeMotionFrames + 1) : 0;
+                if (isLargeForHw) lastLargeMotionAtMs = now;
 
-                // 若為 DXGI 擷取且為局部小區塊更新 (<15% 畫面) 或 CPU 擷取的極小區塊，Tile/LZ4/JPEG 延遲更低；
-                // 僅在偵測到連續 >= 2 幀大面積動態（或已啟用 DXGI GPU 零拷貝紋理）時才惰性初始化 HW H.264/HEVC，避免 StaticIdle 產生 MFT/D3D11 執行緒。
+                // 當偵測到 >= 12% 動態更新或已啟用 DXGI GPU 零拷貝紋理時啟動/維持 HW H.264/HEVC，停止動態後 80ms 自動補送 Lz4Delta 無損銳利文字。
                 bool useHwForThisFrame = false;
-                if (allowHwCodec && got && (hwEnc != null || consecutiveLargeMotionFrames >= 2))
+                if (allowHwCodec && got && (hwEnc != null || consecutiveLargeMotionFrames >= 1))
                 {
                     if (hwEnc == null || hwEncW != enc.StreamWidth || hwEncH != enc.StreamHeight || hwEncFps != _maxFps)
                     {
@@ -2340,7 +2434,7 @@ internal sealed class HostSession : IDisposable
                         if (chosenKind.HasValue)
                         {
                             var dx = cap as DxgiCapturer;
-                            uint bps = ComputeTargetHwBitrateBps(enc.StreamWidth, enc.StreamHeight, _maxFps, _quality, congestionQualityReduction);
+                            uint bps = ComputeTargetHwBitrateBps(enc.StreamWidth, enc.StreamHeight, _maxFps, _quality, congestionQualityReduction, lastEstimatedBwMbps);
                             bool canShareDxgi = dx != null;
                             hwEnc = MfHardwareVideoEncoder.TryCreate(
                                 chosenKind.Value,
@@ -2349,7 +2443,8 @@ internal sealed class HostSession : IDisposable
                                 _maxFps,
                                 bps,
                                 canShareDxgi ? dx!.Device : null,
-                                canShareDxgi ? dx!.Context : null);
+                                canShareDxgi ? dx!.Context : null,
+                                _quality);
                             if (hwEnc != null)
                             {
                                 hwEncW = enc.StreamWidth;
@@ -2378,7 +2473,7 @@ internal sealed class HostSession : IDisposable
                         {
                             long area = 0;
                             for (int i = 0; i < dirtyList.Count; i++) area += (long)dirtyList[i].Width * dirtyList[i].Height;
-                            useHwForThisFrame = area >= (long)(cap.Width * cap.Height * 0.15);
+                            useHwForThisFrame = area >= (long)(cap.Width * cap.Height * 0.12);
                         }
                     }
                 }
@@ -2397,17 +2492,19 @@ internal sealed class HostSession : IDisposable
 
                 if (useHwForThisFrame && hwEnc != null)
                 {
-                    uint targetBps = ComputeTargetHwBitrateBps(enc.StreamWidth, enc.StreamHeight, _maxFps, _quality, congestionQualityReduction);
+                    uint targetBps = ComputeTargetHwBitrateBps(enc.StreamWidth, enc.StreamHeight, _maxFps, _quality, congestionQualityReduction, lastEstimatedBwMbps);
                     hwEnc.UpdateBitrate(targetBps);
+                    hwEnc.UpdateQuality(_quality);
                     var dx = cap as DxgiCapturer;
                     var gpuTex = (dx != null && dx.SkipCpuReadbackForGpuEncoder) ? dx.LastGpuTexture : null;
+                    bool sceneCutIdr = isSceneCutForHw && hwEncPrimed && (now - _lastKeyframeSentAt >= 2000);
                     bool hwCallOk = hwEnc.EncodeFrame(
                         gpuTex,
                         cap.Frame.Data,
                         cap.Frame.Stride,
                         cap.Width,
                         cap.Height,
-                        forceKeyThisFrame || isPendingConfigKeyframe || cap.Frame.IsKeyFrame || !hwEncPrimed || hwForceNextKeyframe,
+                        forceKeyThisFrame || isPendingConfigKeyframe || cap.Frame.IsKeyFrame || !hwEncPrimed || hwForceNextKeyframe || sceneCutIdr || Volatile.Read(ref _forceEpochSkipKeyframe) != 0,
                         out byte[]? hwBuf,
                         out int hwLen,
                         out bool hwIdr,
@@ -2453,7 +2550,7 @@ internal sealed class HostSession : IDisposable
                         hwConsecutiveNoOutput = 0;
                         try
                         {
-                            if ((isPendingConfigKeyframe || !hwEncPrimed) && !hwIdr)
+                            if ((isPendingConfigKeyframe || !hwEncPrimed || Volatile.Read(ref _forceEpochSkipKeyframe) != 0) && !hwIdr)
                             {
                                 hwConsecutiveNoIdr++;
                                 hwForceNextKeyframe = true;
@@ -2513,7 +2610,8 @@ internal sealed class HostSession : IDisposable
                                         for (int i = 0; i < refRects.Count; i++)
                                             dirtyAreaRefine += (long)refRects[i].Width * refRects[i].Height;
                                     }
-                                    if (isDxgiCap || (dirtyAreaRefine > 0 && dirtyAreaRefine < (long)(cap.Width * cap.Height * 0.70)))
+                                    // 僅對局部非全螢幕動態 (<45% 區域) 標記延遲無損補送；連續全螢幕動態播放不標記 Refine 以免無損補送撐爆記憶體與頻寬
+                                    if (cap.Frame.HasMetadata && dirtyAreaRefine > 0 && dirtyAreaRefine < (long)(cap.Width * cap.Height * 0.45))
                                     {
                                         enc.MarkExternalDirtyForRefine(cap.Frame.DirtyRectangles, cap.Width, cap.Height, now);
                                     }
@@ -2637,7 +2735,17 @@ internal sealed class HostSession : IDisposable
                         continue;
                     }
 
-                    var pending = new PendingVideoFrame(seq, frameGen, pktOwner, pktLen, isPendingConfigKeyframe, streamConfigVersion);
+                    bool emitEpochSkip = isKeyFrameOut && Interlocked.Exchange(ref _forceEpochSkipKeyframe, 0) == 1;
+                    var pending = new PendingVideoFrame(
+                        seq,
+                        frameGen,
+                        pktOwner,
+                        pktLen,
+                        isPendingConfigKeyframe,
+                        streamConfigVersion,
+                        EnqueuedAtMs: _clock.ElapsedMilliseconds,
+                        IsKeyFrame: isKeyFrameOut,
+                        EmitEpochSkipBeforeSend: emitEpochSkip);
                     if (!_videoSendChannel.Writer.TryWrite(pending))
                     {
                         try

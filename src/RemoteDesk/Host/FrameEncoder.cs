@@ -53,6 +53,7 @@ internal sealed unsafe class FrameEncoder
     public int CongestionQualityReduction { get; set; }
     public bool Lossless { get; set; } = false; // 外網預設採用 JPEG 高品質平滑補送，避免大量 Deflate 佔滿上傳頻寬
     public bool PreferLz4ForLossless { get; set; } = false;
+    public bool PreferHybridSharpTiles { get; set; } = false;
     public int RefineDelayMs { get; set; } = 350;
     public int MaxRefineTilesPerFrame { get; set; } = 32; // 每次補送預算降至 32 塊 (<50KB)，避免影格突發造成外網佇列延遲飆升
 
@@ -439,7 +440,9 @@ internal sealed unsafe class FrameEncoder
                     {
                         Buffer.MemoryCopy(rawSrc, _prevPtr, (long)_w * _h * 4, (long)_w * _h * 4);
                     }
-                    fullTile = EncodeJpeg(0, 0, _w, _h, kQuality, rawSrc, rawStride);
+                    fullTile = (rawSrc != null && PreferHybridSharpTiles && FastScreenTileCodec.IsSharpUiTile(rawSrc, rawStride, _w, _h))
+                        ? EncodeLz4Delta(0, 0, _w, _h, rawSrc, rawStride)
+                        : EncodeJpeg(0, 0, _w, _h, kQuality, rawSrc, rawStride);
                 }
                 _tilesResultScratch.Clear();
                 _tilesResultScratch.Add(fullTile);
@@ -487,12 +490,24 @@ internal sealed unsafe class FrameEncoder
                 {
                     ResampleRegionBgra(rawSrc, rawStride, _scaledPtr, _streamW * 4, r.X, r.Y, r.Width, r.Height, allowParallel: true);
                 }
-                int q = ComputeTileQuality((long)r.Width * r.Height, totalStreamPixels, isKeyframe: false);
-                _tilesResultScratch.Add(EncodeJpeg(r.X, r.Y, r.Width, r.Height, q, encSrc, encStride));
+                if (PreferHybridSharpTiles
+                    && r.Width * r.Height <= 256 * 256
+                    && FastScreenTileCodec.IsSharpUiTile(encSrc + (long)r.Y * encStride + (long)r.X * 4, encStride, r.Width, r.Height))
+                {
+                    _tilesResultScratch.Add(EncodeLz4Delta(r.X, r.Y, r.Width, r.Height, encSrc, encStride));
+                }
+                else
+                {
+                    int q = ComputeTileQuality((long)r.Width * r.Height, totalStreamPixels, isKeyframe: false);
+                    _tilesResultScratch.Add(EncodeJpeg(r.X, r.Y, r.Width, r.Height, q, encSrc, encStride));
+                    if (Lossless && PreferHybridSharpTiles && r.Width * r.Height < totalStreamPixels * 0.70)
+                        MarkStreamRectForRefine(r, nowMs);
+                }
             }
             else if (consolidated.Count > 1)
             {
                 var tileArray = new EncodedTile[consolidated.Count];
+                var refinedMask = (Lossless && PreferHybridSharpTiles) ? new bool[consolidated.Count] : null;
                 Parallel.For(0, consolidated.Count, i =>
                 {
                     var r = consolidated[i];
@@ -500,10 +515,28 @@ internal sealed unsafe class FrameEncoder
                     {
                         ResampleRegionBgra(rawSrc, rawStride, _scaledPtr, _streamW * 4, r.X, r.Y, r.Width, r.Height, allowParallel: false);
                     }
-                    int q = ComputeTileQuality((long)r.Width * r.Height, totalStreamPixels, isKeyframe: false);
-                    tileArray[i] = EncodeJpeg(r.X, r.Y, r.Width, r.Height, q, encSrc, encStride);
+                    if (PreferHybridSharpTiles
+                        && r.Width * r.Height <= 256 * 256
+                        && FastScreenTileCodec.IsSharpUiTile(encSrc + (long)r.Y * encStride + (long)r.X * 4, encStride, r.Width, r.Height))
+                    {
+                        tileArray[i] = EncodeLz4Delta(r.X, r.Y, r.Width, r.Height, encSrc, encStride);
+                        if (refinedMask != null) refinedMask[i] = true;
+                    }
+                    else
+                    {
+                        int q = ComputeTileQuality((long)r.Width * r.Height, totalStreamPixels, isKeyframe: false);
+                        tileArray[i] = EncodeJpeg(r.X, r.Y, r.Width, r.Height, q, encSrc, encStride);
+                    }
                 });
                 _tilesResultScratch.AddRange(tileArray);
+                if (refinedMask != null)
+                {
+                    for (int i = 0; i < consolidated.Count; i++)
+                    {
+                        if (!refinedMask[i])
+                            MarkStreamRectForRefine(consolidated[i], nowMs);
+                    }
+                }
             }
 
             return _tilesResultScratch;
@@ -567,12 +600,21 @@ internal sealed unsafe class FrameEncoder
                         for (int y = y0; y < y1; y++)
                             Buffer.MemoryCopy(src + (long)y * srcStride + xByteOff, dst + (long)y * dstStride + xByteOff, bytes, bytes);
                         int idx = ty * stx + tx;
-                        kind[idx] = 1;
-                        if (Lossless)
+                        if (PreferHybridSharpTiles
+                            && FastScreenTileCodec.IsSharpUiTile(dst + (long)y0 * dstStride + xByteOff, dstStride, x1 - x0, y1 - y0))
                         {
-                            _changedAt[idx] = nowMs;
-                            _needRefine[idx] = true;
-                            Volatile.Write(ref anyChanged, 1);
+                            kind[idx] = 3;
+                            _needRefine[idx] = false;
+                        }
+                        else
+                        {
+                            kind[idx] = 1;
+                            if (Lossless)
+                            {
+                                _changedAt[idx] = nowMs;
+                                _needRefine[idx] = true;
+                                Volatile.Write(ref anyChanged, 1);
+                            }
                         }
                     }
                 }
@@ -663,10 +705,15 @@ internal sealed unsafe class FrameEncoder
                 int q = ComputeTileQuality((long)r.w * r.h, totalPixels, isKeyframe: key);
                 _tilesResultScratch.Add(EncodeJpeg(r.x, r.y, r.w, r.h, q));
             }
+            else if (r.kind == 3)
+            {
+                _tilesResultScratch.Add(EncodeLz4Delta(r.x, r.y, r.w, r.h, _prevPtr, _streamW * 4));
+            }
             else
             {
                 _tilesResultScratch.Add(Lossless
-                    ? (PreferLz4ForLossless ? EncodeLz4(r.x, r.y, r.w, r.h) : EncodeDeflate(r.x, r.y, r.w, r.h))
+                    ? (PreferHybridSharpTiles ? EncodeLz4Delta(r.x, r.y, r.w, r.h, _prevPtr, _streamW * 4)
+                        : (PreferLz4ForLossless ? EncodeLz4(r.x, r.y, r.w, r.h) : EncodeDeflate(r.x, r.y, r.w, r.h)))
                     : EncodeJpeg(r.x, r.y, r.w, r.h, 92));
             }
             return _tilesResultScratch;
@@ -681,10 +728,15 @@ internal sealed unsafe class FrameEncoder
                 int q = ComputeTileQuality((long)r.w * r.h, totalPixels, isKeyframe: key);
                 result[i] = EncodeJpeg(r.x, r.y, r.w, r.h, q);
             }
+            else if (r.kind == 3)
+            {
+                result[i] = EncodeLz4Delta(r.x, r.y, r.w, r.h, _prevPtr, _streamW * 4);
+            }
             else
             {
                 result[i] = Lossless
-                    ? (PreferLz4ForLossless ? EncodeLz4(r.x, r.y, r.w, r.h) : EncodeDeflate(r.x, r.y, r.w, r.h))
+                    ? (PreferHybridSharpTiles ? EncodeLz4Delta(r.x, r.y, r.w, r.h, _prevPtr, _streamW * 4)
+                        : (PreferLz4ForLossless ? EncodeLz4(r.x, r.y, r.w, r.h) : EncodeDeflate(r.x, r.y, r.w, r.h)))
                     : EncodeJpeg(r.x, r.y, r.w, r.h, 92);
             }
         });
@@ -747,7 +799,10 @@ internal sealed unsafe class FrameEncoder
                     {
                         if (rawSrc != null && (IntPtr)_prevPtr != (IntPtr)rawSrc)
                             Buffer.MemoryCopy(rawSrc, _prevPtr, (long)_w * _h * 4, (long)_w * _h * 4);
-                        EncodeRectAdaptiveJpegPooled(0, 0, _w, _h, kQuality, rawSrc, rawStride, _pooledTilesScratch);
+                        if (rawSrc != null && PreferHybridSharpTiles && FastScreenTileCodec.IsSharpUiTile(rawSrc, rawStride, _w, _h))
+                            _pooledTilesScratch.Add(EncodeLz4DeltaPooled(0, 0, _w, _h, rawSrc, rawStride));
+                        else
+                            EncodeRectAdaptiveJpegPooled(0, 0, _w, _h, kQuality, rawSrc, rawStride, _pooledTilesScratch);
                     }
                 }
                 else
@@ -788,21 +843,51 @@ internal sealed unsafe class FrameEncoder
                         var r = consolidated[0];
                         if (_isScaled)
                             ResampleRegionBgra(rawSrc, rawStride, _scaledPtr, _streamW * 4, r.X, r.Y, r.Width, r.Height, allowParallel: true);
-                        int q = ComputeTileQuality((long)r.Width * r.Height, totalStreamPixels, isKeyframe: false);
-                        EncodeRectAdaptiveJpegPooled(r.X, r.Y, r.Width, r.Height, q, encSrc, encStride, _pooledTilesScratch);
+                        if (PreferHybridSharpTiles
+                            && r.Width * r.Height <= 256 * 256
+                            && FastScreenTileCodec.IsSharpUiTile(encSrc + (long)r.Y * encStride + (long)r.X * 4, encStride, r.Width, r.Height))
+                        {
+                            _pooledTilesScratch.Add(EncodeLz4DeltaPooled(r.X, r.Y, r.Width, r.Height, encSrc, encStride));
+                        }
+                        else
+                        {
+                            int q = ComputeTileQuality((long)r.Width * r.Height, totalStreamPixels, isKeyframe: false);
+                            EncodeRectAdaptiveJpegPooled(r.X, r.Y, r.Width, r.Height, q, encSrc, encStride, _pooledTilesScratch);
+                            if (Lossless && PreferHybridSharpTiles && r.Width * r.Height < totalStreamPixels * 0.70)
+                                MarkStreamRectForRefine(r, nowMs);
+                        }
                     }
                     else if (consolidated.Count > 1)
                     {
                         var arr = new PooledTileSlice[consolidated.Count];
+                        var refinedMask = (Lossless && PreferHybridSharpTiles) ? new bool[consolidated.Count] : null;
                         Parallel.For(0, consolidated.Count, i =>
                         {
                             var r = consolidated[i];
                             if (_isScaled)
                                 ResampleRegionBgra(rawSrc, rawStride, _scaledPtr, _streamW * 4, r.X, r.Y, r.Width, r.Height, allowParallel: false);
-                            int q = ComputeTileQuality((long)r.Width * r.Height, totalStreamPixels, isKeyframe: false);
-                            arr[i] = EncodeJpegPooled(r.X, r.Y, r.Width, r.Height, q, encSrc, encStride);
+                            if (PreferHybridSharpTiles
+                                && r.Width * r.Height <= 256 * 256
+                                && FastScreenTileCodec.IsSharpUiTile(encSrc + (long)r.Y * encStride + (long)r.X * 4, encStride, r.Width, r.Height))
+                            {
+                                arr[i] = EncodeLz4DeltaPooled(r.X, r.Y, r.Width, r.Height, encSrc, encStride);
+                                if (refinedMask != null) refinedMask[i] = true;
+                            }
+                            else
+                            {
+                                int q = ComputeTileQuality((long)r.Width * r.Height, totalStreamPixels, isKeyframe: false);
+                                arr[i] = EncodeJpegPooled(r.X, r.Y, r.Width, r.Height, q, encSrc, encStride);
+                            }
                         });
                         _pooledTilesScratch.AddRange(arr);
+                        if (refinedMask != null)
+                        {
+                            for (int i = 0; i < consolidated.Count; i++)
+                            {
+                                if (!refinedMask[i])
+                                    MarkStreamRectForRefine(consolidated[i], nowMs);
+                            }
+                        }
                     }
                 }
             }
@@ -864,12 +949,21 @@ internal sealed unsafe class FrameEncoder
                                 for (int y = y0; y < y1; y++)
                                     Buffer.MemoryCopy(src + (long)y * srcStride + xByteOff, dst + (long)y * dstStride + xByteOff, bytes, bytes);
                                 int idx = ty * stx + tx;
-                                kind[idx] = 1;
-                                if (Lossless)
+                                if (PreferHybridSharpTiles
+                                    && FastScreenTileCodec.IsSharpUiTile(dst + (long)y0 * dstStride + xByteOff, dstStride, x1 - x0, y1 - y0))
                                 {
-                                    _changedAt[idx] = nowMs;
-                                    _needRefine[idx] = true;
-                                    Volatile.Write(ref anyChanged, 1);
+                                    kind[idx] = 3;
+                                    _needRefine[idx] = false;
+                                }
+                                else
+                                {
+                                    kind[idx] = 1;
+                                    if (Lossless)
+                                    {
+                                        _changedAt[idx] = nowMs;
+                                        _needRefine[idx] = true;
+                                        Volatile.Write(ref anyChanged, 1);
+                                    }
                                 }
                             }
                         }
@@ -959,11 +1053,16 @@ internal sealed unsafe class FrameEncoder
                         int q = ComputeTileQuality((long)r.w * r.h, totalPixels, isKeyframe: key);
                         EncodeRectAdaptiveJpegPooled(r.x, r.y, r.w, r.h, q, null, 0, _pooledTilesScratch);
                     }
+                    else if (r.kind == 3)
+                    {
+                        _pooledTilesScratch.Add(EncodeLz4DeltaPooled(r.x, r.y, r.w, r.h, _prevPtr, _streamW * 4));
+                    }
                     else
                     {
                         if (syncRefineFromFrame) SyncRefineRectToPrev(frame.Data, frame.Stride, r.x, r.y, r.w, r.h);
                         _pooledTilesScratch.Add(Lossless
-                            ? (PreferLz4ForLossless ? EncodeLz4Pooled(r.x, r.y, r.w, r.h) : EncodeDeflatePooled(r.x, r.y, r.w, r.h))
+                            ? (PreferHybridSharpTiles ? EncodeLz4DeltaPooled(r.x, r.y, r.w, r.h, _prevPtr, _streamW * 4)
+                                : (PreferLz4ForLossless ? EncodeLz4Pooled(r.x, r.y, r.w, r.h) : EncodeDeflatePooled(r.x, r.y, r.w, r.h)))
                             : EncodeJpegPooled(r.x, r.y, r.w, r.h, 92));
                     }
                 }
@@ -978,11 +1077,16 @@ internal sealed unsafe class FrameEncoder
                             int q = ComputeTileQuality((long)r.w * r.h, totalPixels, isKeyframe: key);
                             arr[i] = EncodeJpegPooled(r.x, r.y, r.w, r.h, q);
                         }
+                        else if (r.kind == 3)
+                        {
+                            arr[i] = EncodeLz4DeltaPooled(r.x, r.y, r.w, r.h, _prevPtr, _streamW * 4);
+                        }
                         else
                         {
                             if (syncRefineFromFrame) SyncRefineRectToPrev(frame.Data, frame.Stride, r.x, r.y, r.w, r.h);
                             arr[i] = Lossless
-                                ? (PreferLz4ForLossless ? EncodeLz4Pooled(r.x, r.y, r.w, r.h) : EncodeDeflatePooled(r.x, r.y, r.w, r.h))
+                                ? (PreferHybridSharpTiles ? EncodeLz4DeltaPooled(r.x, r.y, r.w, r.h, _prevPtr, _streamW * 4)
+                                    : (PreferLz4ForLossless ? EncodeLz4Pooled(r.x, r.y, r.w, r.h) : EncodeDeflatePooled(r.x, r.y, r.w, r.h)))
                                 : EncodeJpegPooled(r.x, r.y, r.w, r.h, 92);
                         }
                     });
@@ -1260,6 +1364,54 @@ internal sealed unsafe class FrameEncoder
         {
             ArrayPool<byte>.Shared.Return(row);
         }
+    }
+
+    private void MarkStreamRectForRefine(Rectangle r, long nowMs)
+    {
+        int stx = (_streamW + Tile - 1) / Tile;
+        int sty = (_streamH + Tile - 1) / Tile;
+        int x0 = Math.Clamp(r.Left, 0, _streamW);
+        int y0 = Math.Clamp(r.Top, 0, _streamH);
+        int x1 = Math.Clamp(r.Right, 0, _streamW);
+        int y1 = Math.Clamp(r.Bottom, 0, _streamH);
+        if (x1 <= x0 || y1 <= y0) return;
+
+        int tx0 = x0 / Tile;
+        int ty0 = y0 / Tile;
+        int tx1 = Math.Min(stx - 1, (x1 - 1) / Tile);
+        int ty1 = Math.Min(sty - 1, (y1 - 1) / Tile);
+        bool marked = false;
+        for (int ty = ty0; ty <= ty1; ty++)
+        {
+            for (int tx = tx0; tx <= tx1; tx++)
+            {
+                int idx = ty * stx + tx;
+                _changedAt[idx] = nowMs;
+                _needRefine[idx] = true;
+                marked = true;
+            }
+        }
+        if (marked) _hasAnyPendingRefine = true;
+    }
+
+    private EncodedTile EncodeLz4Delta(int x, int y, int w, int h, byte* srcBase, int srcStride)
+    {
+        var slice = EncodeLz4DeltaPooled(x, y, w, h, srcBase, srcStride);
+        try
+        {
+            return new EncodedTile(x, y, w, h, TileEncoding.Lz4Delta, slice.RentedBuffer.AsSpan(0, slice.Length).ToArray());
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(slice.RentedBuffer);
+        }
+    }
+
+    private PooledTileSlice EncodeLz4DeltaPooled(int x, int y, int w, int h, byte* srcBase, int srcStride)
+    {
+        byte* tilePtr = srcBase + (long)y * srcStride + (long)x * 4;
+        int compLen = FastScreenTileCodec.CompressTile(tilePtr, srcStride, w, h, out byte[] rentedOut);
+        return new PooledTileSlice(x, y, w, h, TileEncoding.Lz4Delta, rentedOut, compLen);
     }
 
     private EncodedTile EncodeLz4(int x, int y, int w, int h)

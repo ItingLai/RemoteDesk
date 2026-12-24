@@ -119,7 +119,7 @@ internal sealed class SignalingClient : IDisposable
     public string CurrentClientVersion =>
         !string.IsNullOrWhiteSpace(ClientVersionOverrideForTest)
             ? ClientVersionOverrideForTest!
-            : (typeof(SignalingClient).Assembly.GetName().Version?.ToString(3) ?? "2.2.0");
+            : (typeof(SignalingClient).Assembly.GetName().Version?.ToString(3) ?? "2.2.1");
 
     public SignalingUpdateNotice? LastUpgradeNotice => Volatile.Read(ref _lastUpgradeNotice);
 

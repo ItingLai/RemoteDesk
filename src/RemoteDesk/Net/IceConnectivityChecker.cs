@@ -1128,7 +1128,8 @@ internal sealed class IceConnectivityChecker
         var sw = Stopwatch.StartNew();
         for (int i = 0; i < activeSchedule.Count; i++)
         {
-            nextSendDueMs[activeSchedule[i]] = (long)i * Math.Max(0, _options.PacingIntervalMs);
+            // 前 3 組高優先候選配對立即併發送出，縮短 P2P 初始打洞延遲
+            nextSendDueMs[activeSchedule[i]] = i < 3 ? 0L : (long)(i - 2) * Math.Max(0, _options.PacingIntervalMs);
         }
 
         long firstLowerPrioritySuccessSwMs = -1;
@@ -1403,14 +1404,14 @@ internal sealed class IceConnectivityChecker
                 break;
             }
 
-            long sleepMs = 30;
+            long sleepMs = 20;
             if (nextDueMs != long.MaxValue)
             {
-                sleepMs = Math.Clamp(nextDueMs - sw.ElapsedMilliseconds, 5, 40);
+                sleepMs = Math.Clamp(nextDueMs - sw.ElapsedMilliseconds, 2, 25);
             }
             if (hasNominationInFlight || hasRemoteNomPending || firstLowerPrioritySuccessSwMs >= 0 || hasAnySucceededPair)
             {
-                sleepMs = Math.Min(sleepMs, 15);
+                sleepMs = Math.Min(sleepMs, 10);
             }
             if (_selectedPair != null && controlledHoldRemainingMs > 0)
             {
@@ -1613,13 +1614,13 @@ internal sealed class IceConnectivityChecker
 
         if (viablePairCount <= 1 && !hasPendingNom) return true;
 
-        long nomWaitMs = Math.Clamp(_options.NominationTimeoutMs + 220, 260, 800);
+        long nomWaitMs = Math.Clamp(_options.NominationTimeoutMs, 180, 350);
         bool hasSwitched = switchTick > firstTick;
         long anchorTick = hasSwitched ? switchTick : firstTick;
         long elapsedMs = anchorTick > 0
             ? (long)Stopwatch.GetElapsedTime(anchorTick).TotalMilliseconds
             : 0;
-        long targetHoldMs = hasSwitched && !hasPendingNom ? Math.Min(180, nomWaitMs) : nomWaitMs;
+        long targetHoldMs = hasSwitched && !hasPendingNom ? Math.Min(120, nomWaitMs) : nomWaitMs;
         if (hasPendingNom)
         {
             targetHoldMs = Math.Max(targetHoldMs, nomWaitMs);

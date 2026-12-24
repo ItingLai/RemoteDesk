@@ -264,6 +264,9 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
     private long _lastPongTicks;
     private const int MaxEmittedCursors = 64;
     private readonly ConcurrentQueue<(Cursor Cursor, IntPtr Handle)> _emittedCustomCursors = new();
+    private readonly InputCoalescer _inputCoalescer;
+    internal InputCoalescer InputCoalescerForTest => _inputCoalescer;
+    internal Action<CoalescedMouseMove>? MouseMoveDispatchedForTest { get; set; }
 
     private readonly record struct DecodeWorkItem(HostMsg MsgType, PooledPacket Packet);
 
@@ -338,6 +341,7 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
     internal bool EnableAudioPlaybackHardware { get; set; } = true;
 
     public event Action? Connected;
+    public event Action<string>? ConnectionProgressChanged;
     public event Action<string>? Disconnected;
     public event Action<int, int, string>? Reconnecting;
     public event Action? Reconnected;
@@ -417,6 +421,7 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
         _signalingClient = signalingClient;
         _connCts = CancellationTokenSource.CreateLinkedTokenSource(_sessionCts.Token);
         _decoder = CreateConfiguredDecoder();
+        _inputCoalescer = new InputCoalescer(DispatchCoalescedMouseMoveAsync);
 
         if (identity != null)
         {
@@ -581,7 +586,14 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
         {
             IPEndPoint? endpoint = null;
             Stream? stream = null;
-            ProtocolCapabilities offeredCapabilities = ProtocolCapabilities.FrameSeqAck | ProtocolCapabilities.AudioOpus;
+            ProtocolCapabilities offeredCapabilities = ProtocolCapabilities.FrameSeqAck
+                | ProtocolCapabilities.UdpFec
+                | ProtocolCapabilities.AdaptiveLossTransport
+                | ProtocolCapabilities.FastNackAndFrameBoundary
+                | ProtocolCapabilities.HybridSharpTiles
+                | ProtocolCapabilities.ColorBt709Synced;
+            if (_config.EnableAudio)
+                offeredCapabilities |= ProtocolCapabilities.AudioOpus;
             SecureChannel? preverifiedChannel = null;
             ServerHello? preverifiedHello = null;
             string cleanTarget = TargetIdOrHost.Replace(" ", "").Trim();
@@ -599,6 +611,7 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
             // 判斷是否為 9 位數 ID
             if (isNineDigitId)
             {
+                ReportConnectionProgress("正在探索區網主機…");
                 Log.Info($"正在尋找裝置 ID: {cleanTarget}...");
                 DiscoveredDevice? resolved = null;
                 try
@@ -633,6 +646,7 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
                 if (stream == null && _signalingClient != null)
                 {
                     // 2. 區網未找到或探測失敗，向中央協調伺服器查詢目標裝置在線狀態並發起 P2P 打洞
+                    ReportConnectionProgress("正在透過協調伺服器連線…");
                     Log.Info($"區網廣播未搜尋到，正在向中央伺服器查詢裝置 {cleanTarget}...");
                     DeviceEndpointInfo? dev = null;
                     try
@@ -695,6 +709,7 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
                             _activeSignalingSessionId = sessionId;
 
                             Log.Info($"[P2P/ICE] 正在執行 STUN 候選端點收集、UDP Hole Punching 與失敗分類自動重試 (Session: {sessionId})...");
+                            ReportConnectionProgress("正在建立 P2P 直接通道…");
                             var retryOpts = UdpHolePuncher.BuildRetryOptionsFromTimeout(
                                 timeoutMs: 22000,
                                 retainStandbyBindingsForMonitoring: true);
@@ -797,6 +812,10 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
             }
 
             // 1. 金鑰協商（保留 activeSignalingSessionId 供 Phase 5 連線期間路徑異常時重新交換候選與判斷 SessionExpired）
+            if (preverifiedChannel == null)
+            {
+                ReportConnectionProgress("正在進行加密安全交握…");
+            }
             var (channel, hello) = preverifiedChannel != null && preverifiedHello != null
                 ? (preverifiedChannel, preverifiedHello)
                 : await SecureChannel.ClientHandshakeAsync(
@@ -827,6 +846,7 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
             }
 
         // 2. 身份驗證
+        ReportConnectionProgress("正在驗證連線密碼…");
         if (!string.IsNullOrEmpty(password) && !hello.HasPassword)
         {
             Log.Info($"[Auth] 目標主機 {hello.HostName} ({hello.HostId}) 未啟用密碼保護，略過舊快取密碼並改採一般授權驗證流程。");
@@ -1223,6 +1243,20 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
 
                 Interlocked.Exchange(ref _lastInboundActivityTicks, Stopwatch.GetTimestamp());
                 var msgType = (HostMsg)pkt.Span[0];
+                if (msgType == HostMsg.FrameEpochSkip)
+                {
+                    using (pkt)
+                    {
+                        if (pkt.Length >= 9)
+                        {
+                            var rSkip = new PacketReader(pkt.Span[1..]);
+                            var (minValidSeq, newKeyframeSeq) = MessageCodec.ReadFrameEpochSkip(ref rSkip);
+                            _decoder.ApplyFrameEpochSkip(minValidSeq, newKeyframeSeq);
+                            PurgeDecodeChannelBeforeSeq(decChan, minValidSeq);
+                        }
+                    }
+                    continue;
+                }
                 if (msgType is HostMsg.VideoFrame or HostMsg.VideoCodecFrame or HostMsg.StreamConfig or HostMsg.StreamInfo)
                 {
                     var item = new DecodeWorkItem(msgType, pkt);
@@ -1297,6 +1331,51 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
         }
     }
 
+    private static void PurgeDecodeChannelBeforeSeq(Channel<DecodeWorkItem> decChan, uint minValidSeq)
+    {
+        List<DecodeWorkItem>? kept = null;
+        while (decChan.Reader.TryRead(out var item))
+        {
+            bool drop = false;
+            if (item.MsgType == HostMsg.VideoFrame && item.Packet.Length >= 5)
+            {
+                uint seq = BinaryPrimitives.ReadUInt32LittleEndian(item.Packet.Span.Slice(1, 4));
+                if (unchecked((int)(seq - minValidSeq)) < 0) drop = true;
+            }
+            else if (item.MsgType == HostMsg.VideoCodecFrame && item.Packet.Length >= 7)
+            {
+                uint seq = BinaryPrimitives.ReadUInt32LittleEndian(item.Packet.Span.Slice(3, 4));
+                if (unchecked((int)(seq - minValidSeq)) < 0) drop = true;
+            }
+
+            if (drop)
+            {
+                try { item.Packet.Dispose(); } catch { }
+            }
+            else
+            {
+                kept ??= new List<DecodeWorkItem>(4);
+                kept.Add(item);
+            }
+        }
+
+        if (kept != null)
+        {
+            for (int i = 0; i < kept.Count; i++)
+            {
+                if (!decChan.Writer.TryWrite(kept[i]))
+                {
+                    try { kept[i].Packet.Dispose(); } catch { }
+                }
+            }
+        }
+    }
+
+    private void ReportConnectionProgress(string phase)
+    {
+        try { ConnectionProgressChanged?.Invoke(phase); } catch { }
+    }
+
     internal void DispatchForTest(byte[] msg) => Dispatch(msg.AsSpan());
 
     private void Dispatch(ReadOnlySpan<byte> msg)
@@ -1305,7 +1384,7 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
         Interlocked.Exchange(ref _lastInboundActivityTicks, Stopwatch.GetTimestamp());
         var msgType = (HostMsg)msg[0];
         var payload = msg[1..];
-        if (msgType is HostMsg.VideoFrame or HostMsg.VideoCodecFrame or HostMsg.StreamConfig or HostMsg.StreamInfo)
+        if (msgType is HostMsg.VideoFrame or HostMsg.VideoCodecFrame or HostMsg.StreamConfig or HostMsg.StreamInfo or HostMsg.FrameEpochSkip)
         {
             DispatchMedia(msgType, payload);
         }
@@ -1393,6 +1472,14 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
                 if (decodeStatus == FrameDecodeStatus.Applied && pktCfgVer > StreamConfigVersion)
                     StreamConfigVersion = pktCfgVer;
                 CompleteDecodedFrame(dirty, seq, decodeStatus, sw.Elapsed.TotalMilliseconds);
+                break;
+            }
+            case HostMsg.FrameEpochSkip:
+            {
+                var (minValidSeq, newKeyframeSeq) = MessageCodec.ReadFrameEpochSkip(ref r);
+                _decoder.ApplyFrameEpochSkip(minValidSeq, newKeyframeSeq);
+                var decChan = Volatile.Read(ref _decodeChannel);
+                if (decChan != null) PurgeDecodeChannelBeforeSeq(decChan, minValidSeq);
                 break;
             }
         }
@@ -1872,76 +1959,103 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
         _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
     }
 
-    public void SendMouseMove(int x, int y)
+    private ValueTask DispatchCoalescedMouseMoveAsync(CoalescedMouseMove move, CancellationToken ct)
+    {
+        MouseMoveDispatchedForTest?.Invoke(move);
+        var ch = _channel;
+        if (ch == null) return ValueTask.CompletedTask;
+        var w = PacketWriter.Rent((byte)ViewerMsg.MouseMove, 16).I32(move.X).I32(move.Y);
+        var task = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true, ct);
+        return task.IsCompleted ? ValueTask.CompletedTask : new ValueTask(task);
+    }
+
+    private ValueTask DispatchOrderedPacketAsync(IMemoryOwner<byte> owner, int len, CancellationToken ct)
     {
         var ch = _channel;
-        if (ch == null) return;
-        var w = PacketWriter.Rent((byte)ViewerMsg.MouseMove, 16).I32(x).I32(y);
-        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+        if (ch == null)
+        {
+            owner.Dispose();
+            return ValueTask.CompletedTask;
+        }
+        var task = ch.TrySendAsync(owner, len, highPriority: true, ct);
+        return task.IsCompleted ? ValueTask.CompletedTask : new ValueTask(task);
+    }
+
+    public void SendMouseMove(int x, int y)
+    {
+        _inputCoalescer.SubmitMouseMove(x, y);
     }
 
     public void SendMouseButton(MouseButtonId btn, bool down, int x, int y)
     {
-        var ch = _channel;
-        if (ch == null) return;
-        var w = PacketWriter.Rent((byte)ViewerMsg.MouseButton, 16).U8((byte)btn).Bool(down).I32(x).I32(y);
-        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+        _inputCoalescer.SubmitOrdered(ct =>
+        {
+            var w = PacketWriter.Rent((byte)ViewerMsg.MouseButton, 16).U8((byte)btn).Bool(down).I32(x).I32(y);
+            return DispatchOrderedPacketAsync(w.DetachOwner(out int len), len, ct);
+        });
     }
 
     public void SendMouseWheel(int delta, bool horizontal, int x, int y)
     {
-        var ch = _channel;
-        if (ch == null) return;
-        var w = PacketWriter.Rent((byte)ViewerMsg.MouseWheel, 16).I32(delta).Bool(horizontal).I32(x).I32(y);
-        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+        _inputCoalescer.SubmitOrdered(ct =>
+        {
+            var w = PacketWriter.Rent((byte)ViewerMsg.MouseWheel, 16).I32(delta).Bool(horizontal).I32(x).I32(y);
+            return DispatchOrderedPacketAsync(w.DetachOwner(out int len), len, ct);
+        });
     }
 
     public void SendKey(ushort vk, ushort scan, KeyFlags flags)
     {
-        var ch = _channel;
-        if (ch == null) return;
-        var w = PacketWriter.Rent((byte)ViewerMsg.Key, 16).U16(vk).U16(scan).U8((byte)flags);
-        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+        _inputCoalescer.SubmitOrdered(ct =>
+        {
+            var w = PacketWriter.Rent((byte)ViewerMsg.Key, 16).U16(vk).U16(scan).U8((byte)flags);
+            return DispatchOrderedPacketAsync(w.DetachOwner(out int len), len, ct);
+        });
     }
 
     public void SendText(string text)
     {
-        var ch = _channel;
-        if (ch == null) return;
-        var w = PacketWriter.Rent((byte)ViewerMsg.Text, 16 + (text?.Length ?? 0) * 3).Str(text);
-        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+        _inputCoalescer.SubmitOrdered(ct =>
+        {
+            var w = PacketWriter.Rent((byte)ViewerMsg.Text, 16 + (text?.Length ?? 0) * 3).Str(text);
+            return DispatchOrderedPacketAsync(w.DetachOwner(out int len), len, ct);
+        });
     }
 
     public void SendImeSet(ImeState state)
     {
-        var ch = _channel;
-        if (ch == null) return;
-        var (owner, len) = MessageCodec.ImeRent((byte)ViewerMsg.ImeSet, state);
-        _ = ch.TrySendAsync(owner, len, highPriority: true);
+        _inputCoalescer.SubmitOrdered(ct =>
+        {
+            var (owner, len) = MessageCodec.ImeRent((byte)ViewerMsg.ImeSet, state);
+            return DispatchOrderedPacketAsync(owner, len, ct);
+        });
     }
 
     public void SendImeMode(ImeSyncMode mode)
     {
-        var ch = _channel;
-        if (ch == null) return;
-        var w = PacketWriter.Rent((byte)ViewerMsg.ImeMode, 4).U8((byte)mode);
-        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+        _inputCoalescer.SubmitOrdered(ct =>
+        {
+            var w = PacketWriter.Rent((byte)ViewerMsg.ImeMode, 4).U8((byte)mode);
+            return DispatchOrderedPacketAsync(w.DetachOwner(out int len), len, ct);
+        });
     }
 
     public void SendLockKeys(byte state)
     {
-        var ch = _channel;
-        if (ch == null) return;
-        var w = PacketWriter.Rent((byte)ViewerMsg.LockKeys, 4).U8(state);
-        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+        _inputCoalescer.SubmitOrdered(ct =>
+        {
+            var w = PacketWriter.Rent((byte)ViewerMsg.LockKeys, 4).U8(state);
+            return DispatchOrderedPacketAsync(w.DetachOwner(out int len), len, ct);
+        });
     }
 
     public void SendSpecial(SpecialAction action)
     {
-        var ch = _channel;
-        if (ch == null) return;
-        var w = PacketWriter.Rent((byte)ViewerMsg.Special, 4).U8((byte)action);
-        _ = ch.TrySendAsync(w.DetachOwner(out int len), len, highPriority: true);
+        _inputCoalescer.SubmitOrdered(ct =>
+        {
+            var w = PacketWriter.Rent((byte)ViewerMsg.Special, 4).U8((byte)action);
+            return DispatchOrderedPacketAsync(w.DetachOwner(out int len), len, ct);
+        });
     }
 
     public void SetResolutionMode(ResolutionMode mode) =>
@@ -2111,6 +2225,7 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _peerClosedCleanly = true;
         _pathMonitor?.NotifyPeerClosedNormally("ViewerSession disposed");
+        try { _inputCoalescer.Dispose(); } catch { }
         try { _sessionCts.Cancel(); } catch { }
         try { _connCts.Cancel(); } catch { }
         EndActiveSignalingSessionInBackground();
@@ -2130,6 +2245,7 @@ internal sealed class ViewerSession : IDisposable, IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _peerClosedCleanly = true;
         _pathMonitor?.NotifyPeerClosedNormally("ViewerSession disposed");
+        try { _inputCoalescer.Dispose(); } catch { }
         try { _sessionCts.Cancel(); } catch { }
         try { _connCts.Cancel(); } catch { }
         await EndActiveSignalingSessionAsync(timeoutMs: 500).ConfigureAwait(false);

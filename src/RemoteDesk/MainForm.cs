@@ -75,17 +75,18 @@ internal sealed class MainForm : Form, IHostUi
     private Label _lblIncomingBannerText = null!;
     private Button _btnDisconnectIncoming = null!;
 
-    // 連線中動態提示橫幅 (含旋轉載入環、即時狀態、取消按鈕)
-    private Panel _pnlConnectingBanner = null!;
-    private SpinnerBox _connectingSpinner = null!;
-    private Label _lblConnectingText = null!;
-    private Button _btnCancelConnect = null!;
-    private readonly System.Windows.Forms.Timer _connectingTimer = new() { Interval = 30 };
-    private float _connectingSpinnerAngle;
-    private int _connectingDotCount;
-    private int _connectingTickCount;
-    private string _connectingTarget = "";
+    // 連線中與連線訊息自訂跳出式深色對話框（統一採用置中自訂視窗，不佔用頂部橫幅）
+    private ConnectingDialog? _connectingDialog;
+    private DarkNoticeDialog? _noticeDialog;
     private CancellationTokenSource? _connectingCts;
+    private Action? _connectingCancelAction;
+    private SessionTabItem? _reconnectingTabItem;
+    private bool _isConnecting;
+
+    internal ConnectingDialog? ConnectingDialogForTest => _connectingDialog;
+    internal DarkNoticeDialog? NoticeDialogForTest => _noticeDialog;
+    internal string? LastStatusNoticeForTest { get; private set; }
+    internal bool IsStatusNoticeVisibleForTest => _noticeDialog != null && !_noticeDialog.IsDisposed && _noticeDialog.Visible;
 
     // ---------------- 2. 主體內容視圖容器 ----------------
     private Panel _pnlBodyContainer = null!;
@@ -287,7 +288,7 @@ internal sealed class MainForm : Form, IHostUi
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"啟動被控服務失敗：{ex.Message}\n本機仍可作為控制端連線至其他電腦。", "服務提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            ShowStatusNotice($"被控服務啟動失敗：{FormatSingleLineNotice(ex.Message, 26)}", isError: false, title: "服務提醒", detailToolTip: ex.Message);
         }
 
         InitSignalingClient();
@@ -840,12 +841,15 @@ internal sealed class MainForm : Form, IHostUi
 
         _lblSessionToolbarInfo = new Label
         {
-            Text = "● TLS 1.3 端對端安全加密 • 畫面即時串流中",
+            Text = "● 端對端加密串流中",
             Font = Theme.CreateFont(8.5f),
             ForeColor = Theme.TextSecondary,
-            Location = new Point(14, (Theme.ToolbarHeight - 20) / 2),
-            AutoSize = true,
-            AutoEllipsis = true
+            Location = new Point(14, 0),
+            Size = new Size(260, Theme.ToolbarHeight),
+            TextAlign = ContentAlignment.MiddleLeft,
+            AutoSize = false,
+            AutoEllipsis = true,
+            UseMnemonic = false
         };
 
         // AnyDesk 風格螢幕切換按鈕群 [ 1 ] [ 2 ] ...
@@ -995,12 +999,15 @@ internal sealed class MainForm : Form, IHostUi
         };
         _lblIncomingBannerText = new Label
         {
-            Text = "● 遠端使用者已連線",
+            Text = "● 遠端已連入",
             Font = Theme.CreateFont(9.5f, FontStyle.Bold),
             ForeColor = Theme.Success,
-            Location = new Point(16, 8),
-            AutoSize = true,
-            AutoEllipsis = true
+            Location = new Point(16, 0),
+            Size = new Size(Math.Max(60, _pnlIncomingBanner.ClientSize.Width - 142), _pnlIncomingBanner.Height),
+            TextAlign = ContentAlignment.MiddleLeft,
+            AutoSize = false,
+            AutoEllipsis = true,
+            UseMnemonic = false
         };
         _btnDisconnectIncoming = new Button
         {
@@ -1020,88 +1027,7 @@ internal sealed class MainForm : Form, IHostUi
         _pnlIncomingBanner.Resize += (_, _) =>
         {
             _btnDisconnectIncoming.Location = new Point(_pnlIncomingBanner.ClientSize.Width - 126, 5);
-            _lblIncomingBannerText.MaximumSize = new Size(Math.Max(60, _pnlIncomingBanner.ClientSize.Width - 146), 26);
-        };
-
-        // ---------------- 連線中動態提示橫幅 (含旋轉進度環、即時狀態、取消按鈕) ----------------
-        _pnlConnectingBanner = new Panel
-        {
-            Dock = DockStyle.Top,
-            Height = 42,
-            BackColor = Color.FromArgb(20, 32, 54),
-            Visible = false,
-            Padding = new Padding(16, 0, 16, 0)
-        };
-        _pnlConnectingBanner.Paint += (_, pe) =>
-        {
-            using var borderPen = new Pen(Color.FromArgb(40, 80, 140), 1f);
-            pe.Graphics.DrawLine(borderPen, 0, _pnlConnectingBanner.Height - 1, _pnlConnectingBanner.Width, _pnlConnectingBanner.Height - 1);
-        };
-
-        _connectingSpinner = new SpinnerBox
-        {
-            Location = new Point(16, 10),
-            Size = new Size(22, 22)
-        };
-
-        _lblConnectingText = new Label
-        {
-            Text = "正在連線...",
-            Font = Theme.CreateFont(9.5f, FontStyle.Bold),
-            ForeColor = Theme.TextPrimary,
-            Location = new Point(48, 11),
-            AutoSize = true,
-            AutoEllipsis = true,
-            BackColor = Color.Transparent
-        };
-
-        _btnCancelConnect = new Button
-        {
-            Text = "✕ 取消連線",
-            Size = new Size(96, 26),
-            Location = new Point(_pnlConnectingBanner.Width - 112, 8),
-            Anchor = AnchorStyles.Top | AnchorStyles.Right,
-            FlatStyle = FlatStyle.Flat,
-            BackColor = Color.FromArgb(50, 24, 30),
-            ForeColor = Color.FromArgb(255, 140, 140),
-            Font = Theme.CreateFont(8.5f, FontStyle.Bold),
-            Cursor = Cursors.Hand
-        };
-        _btnCancelConnect.FlatAppearance.BorderColor = Color.FromArgb(120, 45, 55);
-        _btnCancelConnect.MouseEnter += (_, _) =>
-        {
-            _btnCancelConnect.BackColor = Theme.Danger;
-            _btnCancelConnect.ForeColor = Color.White;
-        };
-        _btnCancelConnect.MouseLeave += (_, _) =>
-        {
-            _btnCancelConnect.BackColor = Color.FromArgb(50, 24, 30);
-            _btnCancelConnect.ForeColor = Color.FromArgb(255, 140, 140);
-        };
-        _btnCancelConnect.Click += (_, _) =>
-        {
-            _lblConnectingText.Text = "連線已由使用者取消中...";
-            _connectingCts?.Cancel();
-        };
-
-        _pnlConnectingBanner.Controls.AddRange(new Control[] { _connectingSpinner, _lblConnectingText, _btnCancelConnect });
-        _pnlConnectingBanner.Resize += (_, _) =>
-        {
-            _btnCancelConnect.Location = new Point(_pnlConnectingBanner.ClientSize.Width - 112, 8);
-            _lblConnectingText.MaximumSize = new Size(Math.Max(60, _pnlConnectingBanner.ClientSize.Width - 130), 24);
-        };
-
-        _connectingTimer.Tick += (_, _) =>
-        {
-            _connectingSpinnerAngle = (_connectingSpinnerAngle + 18f) % 360f;
-            _connectingSpinner.Angle = _connectingSpinnerAngle;
-            _connectingTickCount++;
-            if (_connectingTickCount % 12 == 0)
-            {
-                _connectingDotCount = (_connectingDotCount % 3) + 1;
-                string dots = new string('.', _connectingDotCount);
-                _lblConnectingText.Text = $"正在連線至 {_connectingTarget} {dots,-3} 正在建立安全連線與交握";
-            }
+            _lblIncomingBannerText.Bounds = new Rectangle(16, 0, Math.Max(60, _pnlIncomingBanner.ClientSize.Width - 148), _pnlIncomingBanner.ClientSize.Height);
         };
 
         // =========================================================================
@@ -1305,7 +1231,6 @@ internal sealed class MainForm : Form, IHostUi
         _pnlBodyContainer.Controls.Add(_pnlHomeView);
 
         Controls.Add(_pnlBodyContainer);
-        Controls.Add(_pnlConnectingBanner);
         Controls.Add(_pnlIncomingBanner);
         Controls.Add(_pnlHeader);
 
@@ -1316,7 +1241,6 @@ internal sealed class MainForm : Form, IHostUi
         _ = new BorderHitTestFilter(_pnlSessionView, this);
         _ = new BorderHitTestFilter(_pnlSessionToolbar, this);
         _ = new BorderHitTestFilter(_pnlSessionCanvasContainer, this);
-        _ = new BorderHitTestFilter(_pnlConnectingBanner, this);
         _ = new BorderHitTestFilter(_pnlIncomingBanner, this);
 
         UpdateHeaderLayout();
@@ -1489,13 +1413,12 @@ internal sealed class MainForm : Form, IHostUi
         _pnlMonitors.Location = new Point(right - monWidth, btnY);
         right -= monWidth;
 
-        // 左側：連線安全性與即時串流資訊
-        _lblSessionToolbarInfo.Location = new Point(14, (toolbarH - _lblSessionToolbarInfo.Height) / 2);
+        // 左側：連線安全性與即時串流資訊（嚴格單行省略不換行）
         int availToolbarInfo = right - 14 - 10;
         if (availToolbarInfo >= 100)
         {
             _lblSessionToolbarInfo.Visible = true;
-            _lblSessionToolbarInfo.MaximumSize = new Size(availToolbarInfo, 22);
+            _lblSessionToolbarInfo.Bounds = new Rectangle(14, 0, availToolbarInfo, toolbarH);
         }
         else
         {
@@ -1628,6 +1551,10 @@ internal sealed class MainForm : Form, IHostUi
     private void SwitchToHomeTab()
     {
         ExitFullscreen();
+        if (!_isConnecting)
+        {
+            CloseConnectingDialog();
+        }
         _currentSession = null;
 
         foreach (var item in _sessionTabs)
@@ -1650,6 +1577,10 @@ internal sealed class MainForm : Form, IHostUi
 
     private void SwitchToSessionTab(SessionTabItem item)
     {
+        if (!_isConnecting && _reconnectingTabItem != null && !ReferenceEquals(_reconnectingTabItem, item))
+        {
+            CloseConnectingDialog();
+        }
         _currentSession = item;
 
         foreach (var s in _sessionTabs)
@@ -1661,7 +1592,7 @@ internal sealed class MainForm : Form, IHostUi
         }
 
         _lblSessionTitle.Text = $"{item.Title} ({AppConfig.FormatId(item.Session.HostDeviceId)})";
-        _lblSessionToolbarInfo.Text = $"● TLS 1.3 端對端安全加密 • 正在串流 {item.Title}";
+        _lblSessionToolbarInfo.Text = $"● 端對端加密 · {item.Title}";
         UpdateSessionMetrics(item);
         UpdateRemoteControlsBar(item);
 
@@ -1839,6 +1770,10 @@ internal sealed class MainForm : Form, IHostUi
     private void CloseSessionTab(SessionTabItem item)
     {
         ExitFullscreen();
+        if (!_isConnecting && (_currentSession == item || ReferenceEquals(_reconnectingTabItem, item)))
+        {
+            CloseConnectingDialog();
+        }
         try { item.Session.SendDisconnect(); } catch { }
         item.ImeClient.Dispose();
         item.Session.Dispose();
@@ -2297,16 +2232,21 @@ internal sealed class MainForm : Form, IHostUi
 
     private async void DoConnect(string target)
     {
+        if (_isConnecting)
+        {
+            return;
+        }
+
         string clean = target.Replace(" ", "").Trim();
         if (string.IsNullOrEmpty(clean))
         {
-            MessageBox.Show(this, "請輸入遠端設備 9 位數 ID 或 IP 位址！", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            ShowStatusNotice("請輸入 9 位數裝置 ID 或 IP 位址", isError: false);
             return;
         }
 
         if (NetworkHelper.IsSelfTarget(clean, _hostConfig.DeviceId, _viewerConfig.ViewerId))
         {
-            MessageBox.Show(this, "禁止連線到本機自己的 IP 或 ID！", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            ShowStatusNotice("不可連線至本機自己", isError: false);
             return;
         }
 
@@ -2317,13 +2257,26 @@ internal sealed class MainForm : Form, IHostUi
             return;
         }
 
+        _isConnecting = true;
+        HideStatusNotice();
         _inputRemoteAddress.IsLoading = true;
-        StartConnectingAnimation(clean);
 
         _connectingCts = new CancellationTokenSource(TimeSpan.FromSeconds(35));
         var token = _connectingCts.Token;
+        var connectingDlg = ShowConnectingDialog(clean, "正在準備連線…");
 
         ViewerSession? session = null;
+        ConnectPasswordDialog? activePwdDlg = null;
+        void CloseActivePwdDialog()
+        {
+            var pwdDlgToClose = activePwdDlg;
+            activePwdDlg = null;
+            if (pwdDlgToClose != null && !pwdDlgToClose.IsDisposed)
+            {
+                try { pwdDlgToClose.Close(); } catch { }
+                try { pwdDlgToClose.Dispose(); } catch { }
+            }
+        }
         try
         {
             string? savedPwd = _viewerConfig.GetSavedPassword(clean);
@@ -2333,13 +2286,22 @@ internal sealed class MainForm : Form, IHostUi
 
             while (true)
             {
+                CloseActivePwdDialog();
                 session?.Dispose();
                 session = new ViewerSession(clean, _viewerConfig, _discovery, _hostConfig.DeviceId, identity: null, signalingClient: _signalingClient);
+                var currentSession = session;
 
-                ConnectPasswordDialog? activePwdDlg = null;
+                currentSession.ConnectionProgressChanged += phase => SafeUiInvoke(() =>
+                {
+                    if (!IsDisposed && ReferenceEquals(_connectingDialog, connectingDlg) && !connectingDlg.IsDisposed)
+                    {
+                        connectingDlg.UpdatePhase(phase);
+                    }
+                });
+
                 bool promptAcceptedBeforeShow = false;
                 object pwdDlgSync = new();
-                session.PasswordPromptHandler = ctx =>
+                currentSession.PasswordPromptHandler = ctx =>
                 {
                     var tcs = new TaskCompletionSource();
                     ctx.CloseDialogOnRemoteAccepted = () =>
@@ -2350,18 +2312,38 @@ internal sealed class MainForm : Form, IHostUi
 
                     ctx.ShowErrorMessage = err =>
                     {
-                        activePwdDlg?.SetErrorMessage(err);
+                        SafeUiInvoke(() =>
+                        {
+                            if (!connectingDlg.IsDisposed && connectingDlg.Visible)
+                            {
+                                connectingDlg.Hide();
+                            }
+                            if (activePwdDlg != null && !activePwdDlg.IsDisposed)
+                            {
+                                activePwdDlg.SetErrorMessage(err);
+                                if (!activePwdDlg.Visible)
+                                {
+                                    activePwdDlg.Show(this);
+                                }
+                            }
+                        });
                     };
 
                     BeginInvoke(() =>
                     {
                         lock (pwdDlgSync)
                         {
-                            if (promptAcceptedBeforeShow || IsDisposed)
+                            if (promptAcceptedBeforeShow || IsDisposed || token.IsCancellationRequested)
                             {
                                 tcs.TrySetResult();
                                 return;
                             }
+                        }
+
+                        // Non-overlap: hide ConnectingDialog BEFORE showing ConnectPasswordDialog
+                        if (!connectingDlg.IsDisposed && connectingDlg.Visible)
+                        {
+                            connectingDlg.Hide();
                         }
 
                         string hostDisplayName = !string.IsNullOrEmpty(ctx.HostDisplayName) ? ctx.HostDisplayName : clean;
@@ -2369,7 +2351,27 @@ internal sealed class MainForm : Form, IHostUi
 
                         activePwdDlg.PasswordSubmitted += async (enteredPwd, remember) =>
                         {
-                            await ctx.SubmitPasswordAsync(enteredPwd, remember).ConfigureAwait(false);
+                            var dlgToHide = activePwdDlg;
+                            if (dlgToHide != null && !dlgToHide.IsDisposed && dlgToHide.Visible)
+                            {
+                                dlgToHide.Hide();
+                            }
+                            if (!connectingDlg.IsDisposed && (_connectingCts == null || !_connectingCts.IsCancellationRequested))
+                            {
+                                connectingDlg.UpdatePhase("正在驗證連線密碼…");
+                                if (!connectingDlg.Visible && IsHandleCreated && !IsDisposed)
+                                {
+                                    connectingDlg.Show(this);
+                                }
+                            }
+                            try
+                            {
+                                await ctx.SubmitPasswordAsync(enteredPwd, remember).ConfigureAwait(false);
+                            }
+                            catch (Exception ex)
+                            {
+                                Log.Warn($"[MainForm] 傳送連線密碼失敗: {ex.Message}");
+                            }
                         };
 
                         activePwdDlg.FormClosed += (_, _) =>
@@ -2389,30 +2391,33 @@ internal sealed class MainForm : Form, IHostUi
 
                 try
                 {
-                    await session.ConnectAsync(pwd, token, forceInteractive).ConfigureAwait(true);
-                    activePwdDlg?.Close();
-                    if (session.HostDeviceId == _hostConfig.DeviceId || session.HostDeviceId == _viewerConfig.ViewerId)
+                    await currentSession.ConnectAsync(pwd, token, forceInteractive).ConfigureAwait(true);
+                    CloseActivePwdDialog();
+                    if (currentSession.HostDeviceId == _hostConfig.DeviceId || currentSession.HostDeviceId == _viewerConfig.ViewerId)
                     {
-                        session.Dispose();
-                        StopConnectingAnimation();
-                        MessageBox.Show(this, "禁止連線到本機自己的 IP 或 ID！", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        currentSession.Dispose();
+                        CloseConnectingDialog();
+                        ShowStatusNotice("不可連線至本機自己", isError: false);
                         return;
                     }
                     break; // 身份驗證通過，連線建立完成
                 }
                 catch (UnauthorizedAccessException ex)
                 {
-                    activePwdDlg?.Close();
-                    StopConnectingAnimation();
-                    if (session.ClearedStaleSavedPassword)
+                    CloseActivePwdDialog();
+                    if (!connectingDlg.IsDisposed && connectingDlg.Visible)
+                    {
+                        connectingDlg.Hide();
+                    }
+                    if (currentSession.ClearedStaleSavedPassword)
                     {
                         _viewerConfig.Save();
                     }
 
                     if (ex is NeedPasswordException)
                     {
-                        string hostDisplayName = !string.IsNullOrEmpty(session.HostDeviceName)
-                            ? session.HostDeviceName
+                        string hostDisplayName = !string.IsNullOrEmpty(currentSession.HostDeviceName)
+                            ? currentSession.HostDeviceName
                             : clean;
 
                         errorHint = ex.Message;
@@ -2439,18 +2444,24 @@ internal sealed class MainForm : Form, IHostUi
                                 _viewerConfig.Save();
                             }
 
-                            StartConnectingAnimation(clean);
+                            connectingDlg = ShowConnectingDialog(clean, "正在驗證連線密碼…");
                             continue;
                         }
+
+                        currentSession.Dispose();
+                        CloseConnectingDialog();
+                        return;
                     }
 
-                    session.Dispose();
-                    MessageBox.Show(this, $"連線請求未被核准或已被拒絕：\n{ex.Message}", "連線未授權", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    currentSession.Dispose();
+                    CloseConnectingDialog();
+                    ShowStatusNotice($"連線未獲核准：{FormatSingleLineNotice(ex.Message, 24)}", isError: true, title: "連線遭拒", detailToolTip: ex.Message);
                     return;
                 }
             }
 
-            // 連線成功，記錄到最近連線
+            // 連線成功，先關閉連線等待視窗，再記錄到最近連線
+            CloseConnectingDialog();
             string? directAddr = DeviceOnlineStatusTracker.IsValidDeviceId(clean) ? null : clean;
             _viewerConfig.TouchRecent(clean, session.HostDeviceId, session.HostDeviceName, directAddr, Protocol.DefaultTcpPort);
             _viewerConfig.Save();
@@ -2609,6 +2620,37 @@ internal sealed class MainForm : Form, IHostUi
                 catch { }
             };
 
+            session.Reconnecting += (attempt, maxAttempts, _) => SafeUiInvoke(() =>
+            {
+                if (_currentSession == tabItem && !_isConnecting && !IsDisposed && _sessionTabs.Contains(tabItem))
+                {
+                    ShowConnectingDialog(
+                        tabItem.Title,
+                        $"連線中斷，正在嘗試第 {attempt}/{maxAttempts} 次重連…",
+                        onCancel: () =>
+                        {
+                            CloseConnectingDialog();
+                            if (_sessionTabs.Contains(tabItem))
+                            {
+                                CloseSessionTab(tabItem);
+                            }
+                            else
+                            {
+                                try { tabItem.Session.Dispose(); } catch { }
+                            }
+                        },
+                        reconnectTab: tabItem);
+                }
+            });
+
+            session.Reconnected += () => SafeUiInvoke(() =>
+            {
+                if (!_isConnecting && ReferenceEquals(_reconnectingTabItem, tabItem))
+                {
+                    CloseConnectingDialog();
+                }
+            });
+
             session.Disconnected += reason => BeginInvoke(() =>
             {
                 ExitFullscreen();
@@ -2623,43 +2665,163 @@ internal sealed class MainForm : Form, IHostUi
         }
         catch (OperationCanceledException)
         {
+            CloseActivePwdDialog();
             session?.Dispose();
             // 使用者手動取消連線，不彈出錯誤對話盒
         }
         catch (Exception ex)
         {
+            CloseActivePwdDialog();
             session?.Dispose();
             if (_connectingCts == null || !_connectingCts.IsCancellationRequested)
             {
-                MessageBox.Show(this, $"無法連線至遠端設備：\n{ex.Message}", "連線失敗", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                CloseConnectingDialog();
+                ShowStatusNotice(FormatConnectFailureNotice(ex), isError: true, title: "連線失敗", detailToolTip: ex.Message);
             }
         }
         finally
         {
-            StopConnectingAnimation();
+            CloseActivePwdDialog();
+            CloseConnectingDialog();
             _inputRemoteAddress.IsLoading = false;
+            _isConnecting = false;
             _connectingCts?.Dispose();
             _connectingCts = null;
         }
     }
 
-    private void StartConnectingAnimation(string target)
+    private ConnectingDialog ShowConnectingDialog(
+        string target,
+        string initialPhase = "正在建立安全連線…",
+        Action? onCancel = null,
+        SessionTabItem? reconnectTab = null)
     {
-        _connectingTarget = AppConfig.FormatId(target);
-        _connectingSpinnerAngle = 0f;
-        _connectingDotCount = 0;
-        _connectingTickCount = 0;
-        _connectingSpinner.Angle = 0f;
-        _lblConnectingText.Text = $"正在連線至 {_connectingTarget} ... 正在建立安全連線與交握";
-        _pnlConnectingBanner.Visible = true;
-        _pnlConnectingBanner.BringToFront();
-        _connectingTimer.Start();
+        _connectingCancelAction = onCancel ?? (() => _connectingCts?.Cancel());
+        _reconnectingTabItem = reconnectTab;
+
+        if (_connectingDialog != null && !_connectingDialog.IsDisposed)
+        {
+            _connectingDialog.UpdateTarget(target);
+            _connectingDialog.UpdatePhase(initialPhase);
+            if (!_connectingDialog.Visible && IsHandleCreated && !IsDisposed)
+            {
+                _connectingDialog.Show(this);
+            }
+            return _connectingDialog;
+        }
+
+        var dlg = new ConnectingDialog(target, initialPhase);
+        dlg.CancelRequested += () => _connectingCancelAction?.Invoke();
+        _connectingDialog = dlg;
+        if (IsHandleCreated && !IsDisposed)
+        {
+            dlg.Show(this);
+        }
+        return dlg;
     }
 
-    private void StopConnectingAnimation()
+    private void CloseConnectingDialog()
     {
-        _connectingTimer.Stop();
-        _pnlConnectingBanner.Visible = false;
+        _connectingCancelAction = null;
+        _reconnectingTabItem = null;
+        var dlg = _connectingDialog;
+        _connectingDialog = null;
+        dlg?.CloseAndDispose();
+    }
+
+    internal static string FormatSingleLineNotice(string? raw, int maxChars = 34)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        string firstLine = raw.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "";
+        while (firstLine.Contains("  ", StringComparison.Ordinal))
+            firstLine = firstLine.Replace("  ", " ", StringComparison.Ordinal);
+        if (firstLine.Length > maxChars && maxChars > 3)
+            return firstLine[..(maxChars - 1)].TrimEnd('：', ':', '，', ',', '。', ' ') + "…";
+        return firstLine;
+    }
+
+    internal static string FormatConnectFailureNotice(Exception ex)
+    {
+        if (ex is TimeoutException)
+            return "連線逾時，請確認目標裝置已上線";
+
+        string raw = ex.Message ?? "";
+        if (raw.Contains("離線", StringComparison.Ordinal))
+            return "對方裝置目前離線";
+        if (raw.Contains("找不到裝置", StringComparison.Ordinal))
+            return "找不到此裝置 ID，請確認後重試";
+        if (raw.Contains("外網 P2P", StringComparison.Ordinal) || raw.Contains("打洞", StringComparison.Ordinal))
+            return "外網 P2P 連線失敗，請檢查雙端網路";
+        if (raw.Contains("建立工作階段失敗", StringComparison.Ordinal) || raw.Contains("Signaling", StringComparison.OrdinalIgnoreCase))
+            return "無法連線至協調伺服器，請稍後再試";
+        if (raw.Contains("本機自己", StringComparison.Ordinal))
+            return "不可連線至本機自己";
+        if (raw.Contains("禁止使用主機名稱", StringComparison.Ordinal))
+            return "請輸入 9 位數裝置 ID 連線";
+        if (raw.Contains("無效的", StringComparison.Ordinal))
+            return "裝置 ID 或位址格式無效";
+        if (raw.Contains("逾時", StringComparison.Ordinal) || raw.Contains("timed out", StringComparison.OrdinalIgnoreCase))
+            return "連線逾時，請確認目標裝置已上線";
+        if (raw.Contains("忙碌中", StringComparison.Ordinal) || raw.Contains("拒絕", StringComparison.Ordinal))
+            return "對方主機忙碌中或已拒絕連線";
+        if (raw.Contains("版本", StringComparison.Ordinal) && raw.Contains("更新", StringComparison.Ordinal))
+            return "軟體版本過舊，請更新至最新版本";
+
+        string concise = FormatSingleLineNotice(raw, 28);
+        return string.IsNullOrEmpty(concise) ? "無法連線至遠端設備" : $"連線失敗：{concise}";
+    }
+
+    private void ShowStatusNotice(string message, bool isError = true, string? title = null, string? detailToolTip = null)
+    {
+        string singleLine = FormatSingleLineNotice(message, 42);
+        string resolvedTitle = !string.IsNullOrWhiteSpace(title)
+            ? title!
+            : (isError ? "連線失敗" : "連線提示");
+        LastStatusNoticeForTest = singleLine;
+        if (IsDisposed || Disposing) return;
+        SafeUiInvoke(() =>
+        {
+            if (IsDisposed || Disposing) return;
+            CloseConnectingDialog();
+            HideStatusNotice();
+
+            var dlg = new DarkNoticeDialog(resolvedTitle, singleLine, isError, detailToolTip);
+            dlg.FormClosed += (_, _) =>
+            {
+                if (ReferenceEquals(_noticeDialog, dlg))
+                    _noticeDialog = null;
+                try { dlg.Dispose(); } catch { }
+            };
+            _noticeDialog = dlg;
+            if (IsHandleCreated && !IsDisposed && Visible)
+            {
+                dlg.Show(this);
+            }
+        });
+    }
+
+    private void HideStatusNotice()
+    {
+        var dlg = _noticeDialog;
+        _noticeDialog = null;
+        dlg?.CloseAndDispose();
+    }
+
+    private void SafeUiInvoke(Action action)
+    {
+        if (IsDisposed || Disposing) return;
+        try
+        {
+            if (!InvokeRequired)
+            {
+                action();
+                return;
+            }
+            if (!IsHandleCreated) return;
+            BeginInvoke(action);
+        }
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { }
     }
 
     private void ToggleFullscreen()
@@ -2673,7 +2835,7 @@ internal sealed class MainForm : Form, IHostUi
             _pnlHeader.Visible = false;
             _pnlSessionToolbar.Visible = false;
             _pnlIncomingBanner.Visible = false;
-            _pnlConnectingBanner.Visible = false;
+            HideStatusNotice();
 
             WindowState = FormWindowState.Normal;
             FormBorderStyle = FormBorderStyle.None;
@@ -2774,7 +2936,8 @@ internal sealed class MainForm : Form, IHostUi
     {
         BeginInvoke(() =>
         {
-            _lblIncomingBannerText.Text = $"🟢 遠端使用者已連入本機: {session.ViewerName} (ID: {AppConfig.FormatId(session.ViewerId)}) | 來源 IP: {session.RemoteAddress}";
+            _lblIncomingBannerText.Text = $"● 遠端已連入：{session.ViewerName} ({AppConfig.FormatId(session.ViewerId)}) · {session.RemoteAddress}";
+            _lblIncomingBannerText.Bounds = new Rectangle(16, 0, Math.Max(60, _pnlIncomingBanner.ClientSize.Width - 148), _pnlIncomingBanner.ClientSize.Height);
             _pnlIncomingBanner.Visible = true;
         });
     }
@@ -2903,8 +3066,8 @@ internal sealed class MainForm : Form, IHostUi
         try { _statusPollCts.Cancel(); } catch { }
         try { _statusPollCts.Dispose(); } catch { }
 
-        try { _connectingTimer.Stop(); } catch { }
-        try { _connectingTimer.Dispose(); } catch { }
+        HideStatusNotice();
+        CloseConnectingDialog();
         var prevConnCts = Interlocked.Exchange(ref _connectingCts, null);
         if (prevConnCts != null)
         {
@@ -2997,28 +3160,6 @@ internal sealed class MainForm : Form, IHostUi
             {
                 _updateDialogOpen = false;
             }
-        }
-    }
-
-    private sealed class SpinnerBox : Control
-    {
-        private float _angle;
-        public float Angle
-        {
-            get => _angle;
-            set { _angle = value; Invalidate(); }
-        }
-
-        public SpinnerBox()
-        {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
-                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
-            BackColor = Color.Transparent;
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            VectorIcons.DrawSpinner(e.Graphics, ClientRectangle, _angle, Theme.Accent, 2.4f);
         }
     }
 
@@ -3130,13 +3271,14 @@ internal sealed class MainForm : Form, IHostUi
                 try
                 {
                     System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(SafeDownloadUrl) { UseShellExecute = true });
+                    DialogResult = DialogResult.OK;
+                    Close();
                 }
                 catch (Exception ex)
                 {
-                    MessageBox.Show(this, $"無法自動開啟瀏覽器，請手動前往：\n{SafeDownloadUrl}\n\n({ex.Message})", "下載連結", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    lblMsg.ForeColor = Theme.Warning;
+                    lblMsg.Text = $"無法自動開啟瀏覽器，請手動前往上方下載頁面。\n({ex.Message})";
                 }
-                DialogResult = DialogResult.OK;
-                Close();
             };
 
             var btnClose = new Button

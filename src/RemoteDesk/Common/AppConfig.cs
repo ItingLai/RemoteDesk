@@ -116,7 +116,7 @@ internal sealed class ViewerConfig
     public Dictionary<string, string> SavedPasswords { get; set; } = new();
     public ImeSyncMode ImeMode { get; set; } = ImeSyncMode.Bound;
     public int Quality { get; set; } = 70;
-    public int MaxFps { get; set; } = 30;
+    public int MaxFps { get; set; } = 60;
     public bool Lossless { get; set; } = true;
     public ResolutionMode ResolutionMode { get; set; } = ResolutionMode.Auto;
     public bool FitToWindow { get; set; } = true;

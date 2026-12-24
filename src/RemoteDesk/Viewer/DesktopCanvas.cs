@@ -23,7 +23,6 @@ internal sealed class DesktopCanvas : Control
     private Rectangle _destRect;
     private int _lastMouseX = -1, _lastMouseY = -1;
     private long _lastRenderedFrameVersion;
-    private long _lastMouseMoveTicks;
 
     // 快取待機提示字型與畫刷，避免每次 Paint 重新配置
     private readonly Font _waitFont = new("Microsoft JhengHei UI", 12f, FontStyle.Regular);
@@ -64,6 +63,18 @@ internal sealed class DesktopCanvas : Control
     private uint _lastUploadedVersion;
     private int _swapW;
     private int _swapH;
+    private sealed class CanvasSharedSlot
+    {
+        public IntPtr SharedHandle;
+        public long ProducerEpoch;
+        public long CanvasEpoch;
+        public ID3D11Texture2D? Texture;
+        public ID3D11VideoProcessorInputView? InputView;
+    }
+    private readonly CanvasSharedSlot[] _sharedSlots = new CanvasSharedSlot[D3D11ZeroCopyPresenter.SlotCount]
+    {
+        new(), new(), new()
+    };
 
     public bool FitToWindow
     {
@@ -405,6 +416,7 @@ internal sealed class DesktopCanvas : Control
                 }
 
                 _d3dInitialized = true;
+                _session.Decoder.ZeroCopyPresenter.AttachCanvas();
                 return true;
             }
             catch
@@ -470,17 +482,22 @@ internal sealed class DesktopCanvas : Control
 
             long decodedVer = _session.CurrentDecodedFrameVersion;
             var renderSw = Stopwatch.StartNew();
+            var presenter = _session.Decoder.ZeroCopyPresenter;
+            presenter.AttachCanvas();
+            ZeroCopyRenderLease zeroCopyLease = default;
+            bool hasZeroCopyLease = false;
             try
             {
                 int frameW = _session.Decoder.Width;
                 int frameH = _session.Decoder.Height;
                 if (frameW <= 0 || frameH <= 0) return false;
 
-                if (_srcTex == null || _srcTexW != frameW || _srcTexH != frameH || _vp == null || _vpEnum == null)
+                if (_srcTexW != frameW || _srcTexH != frameH || _vp == null || _vpEnum == null)
                 {
                     _vpInView?.Dispose(); _vpInView = null;
                     _srcTex?.Dispose(); _srcTex = null;
                     _vpOutView?.Dispose(); _vpOutView = null;
+                    ReleaseSharedSlotViewsLocked(disposeTextures: false);
                     _vp?.Dispose(); _vp = null;
                     _vpEnum?.Dispose(); _vpEnum = null;
 
@@ -498,33 +515,69 @@ internal sealed class DesktopCanvas : Control
                     _videoDevice.CreateVideoProcessorEnumerator(ref vpDesc, out _vpEnum).CheckError();
                     _videoDevice.CreateVideoProcessor(_vpEnum!, 0, out _vp).CheckError();
 
-                    _srcTex = _device.CreateTexture2D(new Texture2DDescription
-                    {
-                        Width = (uint)frameW,
-                        Height = (uint)frameH,
-                        MipLevels = 1,
-                        ArraySize = 1,
-                        Format = Format.B8G8R8A8_UNorm,
-                        SampleDescription = new SampleDescription(1, 0),
-                        Usage = ResourceUsage.Default,
-                        BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget,
-                    });
-                    _videoDevice.CreateVideoProcessorInputView(_srcTex, _vpEnum!, new VideoProcessorInputViewDescription
-                    {
-                        FourCC = 0,
-                        ViewDimension = VideoProcessorInputViewDimension.Texture2D,
-                        Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0, ArraySlice = 0 }
-                    }, out _vpInView).CheckError();
                     _srcTexW = frameW;
                     _srcTexH = frameH;
                     _lastUploadedVersion = 0;
                 }
 
-                if (!_session.Decoder.TryUploadLatestFrameToD3D11(_context, _srcTex, ref _lastUploadedVersion, out int curW, out int curH))
-                    return false;
+                ID3D11VideoProcessorInputView? activeInputView = null;
+                uint cpuVer = _session.Decoder.CpuBufferFrameVersion;
+                if (presenter.TryAcquireLatestForRender(out zeroCopyLease))
+                {
+                    hasZeroCopyLease = true;
+                    if (zeroCopyLease.Width == frameW
+                        && zeroCopyLease.Height == frameH
+                        && unchecked((int)(zeroCopyLease.FrameVersion - cpuVer)) >= 0)
+                    {
+                        activeInputView = TryGetOrOpenSharedInputViewLocked(in zeroCopyLease);
+                        if (activeInputView == null)
+                        {
+                            presenter.DisableCrossAdapterZeroCopy();
+                            presenter.ReleaseRenderRef(zeroCopyLease);
+                            hasZeroCopyLease = false;
+                        }
+                    }
+                    else
+                    {
+                        presenter.ReleaseRenderRef(zeroCopyLease);
+                        hasZeroCopyLease = false;
+                    }
+                }
 
-                if (curW != _srcTexW || curH != _srcTexH)
-                    return false;
+                if (activeInputView == null)
+                {
+                    if (_srcTex == null || _vpInView == null)
+                    {
+                        _vpInView?.Dispose(); _vpInView = null;
+                        _srcTex?.Dispose(); _srcTex = null;
+                        _srcTex = _device.CreateTexture2D(new Texture2DDescription
+                        {
+                            Width = (uint)frameW,
+                            Height = (uint)frameH,
+                            MipLevels = 1,
+                            ArraySize = 1,
+                            Format = Format.B8G8R8A8_UNorm,
+                            SampleDescription = new SampleDescription(1, 0),
+                            Usage = ResourceUsage.Default,
+                            BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget,
+                        });
+                        _videoDevice.CreateVideoProcessorInputView(_srcTex, _vpEnum!, new VideoProcessorInputViewDescription
+                        {
+                            FourCC = 0,
+                            ViewDimension = VideoProcessorInputViewDimension.Texture2D,
+                            Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0, ArraySlice = 0 }
+                        }, out _vpInView).CheckError();
+                        _lastUploadedVersion = 0;
+                    }
+
+                    if (!_session.Decoder.TryUploadLatestFrameToD3D11(_context, _srcTex, ref _lastUploadedVersion, out int curW, out int curH))
+                        return false;
+
+                    if (curW != _srcTexW || curH != _srcTexH)
+                        return false;
+
+                    activeInputView = _vpInView;
+                }
 
                 if (_backBuffer == null || _vpOutView == null)
                 {
@@ -539,6 +592,7 @@ internal sealed class DesktopCanvas : Control
                 }
 
                 _videoContext.VideoProcessorSetStreamFrameFormat(_vp!, 0, VideoFrameFormat.Progressive);
+                _videoContext.VideoProcessorSetStreamColorSpace(_vp!, 0, new VideoProcessorColorSpace { Usage = 0, RGB_Range = 0, YCbCr_Matrix = 1, Nominal_Range = 2 });
                 _videoContext.VideoProcessorSetStreamAlpha(_vp!, 0, false, 1.0f);
                 _videoContext.VideoProcessorSetStreamSourceRect(_vp!, 0, true, new RawRect(0, 0, frameW, frameH));
                 _videoContext.VideoProcessorSetStreamDestRect(_vp!, 0, true, new RawRect(_destRect.Left, _destRect.Top, _destRect.Right, _destRect.Bottom));
@@ -548,7 +602,7 @@ internal sealed class DesktopCanvas : Control
                     Rgba = new VideoColorRgba { R = 20f / 255f, G = 20f / 255f, B = 20f / 255f, A = 1f }
                 });
 
-                var stream = new VideoProcessorStream { Enable = true, InputSurface = _vpInView! };
+                var stream = new VideoProcessorStream { Enable = true, InputSurface = activeInputView! };
                 _videoContext.VideoProcessorBlt(_vp!, _vpOutView!, 0, 1, new[] { stream });
                 var presentHr = _swapChain.Present(0, PresentFlags.None);
                 renderSw.Stop();
@@ -573,11 +627,90 @@ internal sealed class DesktopCanvas : Control
                 _d3dFailed = true;
                 return false;
             }
+            finally
+            {
+                if (hasZeroCopyLease)
+                {
+                    presenter.ReleaseRenderRef(zeroCopyLease);
+                }
+            }
+        }
+    }
+
+    private ID3D11VideoProcessorInputView? TryGetOrOpenSharedInputViewLocked(in ZeroCopyRenderLease lease)
+    {
+        if (_device == null || _videoDevice == null || _vpEnum == null || (uint)lease.SlotIndex >= _sharedSlots.Length)
+            return null;
+
+        var slot = _sharedSlots[lease.SlotIndex];
+        if (slot.Texture != null
+            && slot.InputView != null
+            && slot.SharedHandle == lease.SharedHandle
+            && slot.ProducerEpoch == lease.ProducerEpoch
+            && slot.CanvasEpoch == lease.CanvasEpoch)
+        {
+            return slot.InputView;
+        }
+
+        slot.InputView?.Dispose(); slot.InputView = null;
+        slot.Texture?.Dispose(); slot.Texture = null;
+        slot.SharedHandle = IntPtr.Zero;
+
+        try
+        {
+            var sharedTex = _device.OpenSharedResource<ID3D11Texture2D>(lease.SharedHandle);
+            if (sharedTex == null) return null;
+
+            ID3D11VideoProcessorInputView? inView = null;
+            try
+            {
+                _videoDevice.CreateVideoProcessorInputView(sharedTex, _vpEnum, new VideoProcessorInputViewDescription
+                {
+                    FourCC = 0,
+                    ViewDimension = VideoProcessorInputViewDimension.Texture2D,
+                    Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0, ArraySlice = 0 }
+                }, out inView).CheckError();
+
+                slot.Texture = sharedTex;
+                slot.InputView = inView;
+                slot.SharedHandle = lease.SharedHandle;
+                slot.ProducerEpoch = lease.ProducerEpoch;
+                slot.CanvasEpoch = lease.CanvasEpoch;
+                return inView;
+            }
+            catch
+            {
+                inView?.Dispose();
+                sharedTex.Dispose();
+                return null;
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void ReleaseSharedSlotViewsLocked(bool disposeTextures)
+    {
+        for (int i = 0; i < _sharedSlots.Length; i++)
+        {
+            _sharedSlots[i].InputView?.Dispose();
+            _sharedSlots[i].InputView = null;
+            if (disposeTextures)
+            {
+                _sharedSlots[i].Texture?.Dispose();
+                _sharedSlots[i].Texture = null;
+                _sharedSlots[i].SharedHandle = IntPtr.Zero;
+                _sharedSlots[i].ProducerEpoch = 0;
+                _sharedSlots[i].CanvasEpoch = 0;
+            }
         }
     }
 
     private void HandleDeviceLostLocked()
     {
+        _session.Decoder.ZeroCopyPresenter.NotifyDeviceLost();
         ReleaseD3D11ResourcesLocked();
         _d3dRetryCount++;
         if (_d3dRetryCount >= 2)
@@ -596,7 +729,9 @@ internal sealed class DesktopCanvas : Control
 
     private void ReleaseD3D11ResourcesLocked()
     {
+        _session.Decoder.ZeroCopyPresenter.DetachCanvas();
         _d3dInitialized = false;
+        ReleaseSharedSlotViewsLocked(disposeTextures: true);
         _vpInView?.Dispose(); _vpInView = null;
         _vpOutView?.Dispose(); _vpOutView = null;
         _srcTex?.Dispose(); _srcTex = null;
@@ -623,6 +758,9 @@ internal sealed class DesktopCanvas : Control
             clientX, clientY, _destRect, origW, origH, out remoteX, out remoteY);
     }
 
+    internal void SimulateMouseMoveForTest(int clientX, int clientY) =>
+        OnMouseMove(new MouseEventArgs(MouseButtons.None, 0, clientX, clientY, 0));
+
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
@@ -630,14 +768,9 @@ internal sealed class DesktopCanvas : Control
         {
             if (rx != _lastMouseX || ry != _lastMouseY)
             {
-                long nowTicks = Stopwatch.GetTimestamp();
-                if (_lastMouseMoveTicks == 0 || Stopwatch.GetElapsedTime(_lastMouseMoveTicks, nowTicks).TotalMilliseconds >= 8.0)
-                {
-                    _lastMouseMoveTicks = nowTicks;
-                    _lastMouseX = rx;
-                    _lastMouseY = ry;
-                    _session.SendMouseMove(rx, ry);
-                }
+                _lastMouseX = rx;
+                _lastMouseY = ry;
+                _session.SendMouseMove(rx, ry);
             }
         }
     }

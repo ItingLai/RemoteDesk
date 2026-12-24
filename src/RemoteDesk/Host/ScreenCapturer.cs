@@ -352,15 +352,18 @@ internal sealed class DxgiCapturer : IScreenCapturer
                 return true;
             }
 
-            long dirtyArea = 0;
-            for (int i = 0; i < _dirtyRects.Count; i++)
+            bool usePartialReadback = false;
+            if (!isKey && _dirtyRects.Count > 0)
             {
-                var r = _dirtyRects[i];
-                dirtyArea += (long)r.Width * r.Height;
+                long dirtyArea = ConsolidateDirtyRectsForReadback(_dirtyRects, _consolidatedScratch, _width, _height, DirtyExpandPx);
+                long totalArea = (long)_width * _height;
+                usePartialReadback = dirtyArea < (long)(totalArea * 0.70) && _consolidatedScratch.Count <= 32;
             }
-
-            long totalArea = (long)_width * _height;
-            bool usePartialReadback = !isKey && dirtyArea < (long)(totalArea * 0.55) && _dirtyRects.Count <= 16;
+            else if (!isKey && _moveRects.Count > 0)
+            {
+                _consolidatedScratch.Clear();
+                usePartialReadback = true;
+            }
 
             if (usePartialReadback)
             {
@@ -444,29 +447,67 @@ internal sealed class DxgiCapturer : IScreenCapturer
         });
     }
 
-    private unsafe void CopyDirtyRegionsPartial(ID3D11Texture2D tex)
+    internal static long ConsolidateDirtyRectsForReadback(
+        IReadOnlyList<Rectangle> rawRects,
+        List<Rectangle> dst,
+        int width,
+        int height,
+        int expandPx = 0)
     {
-        if (_dirtyRects.Count == 0) return;
-
-        _consolidatedScratch.Clear();
-        int expand = Math.Max(0, DirtyExpandPx);
-        for (int i = 0; i < _dirtyRects.Count; i++)
+        dst.Clear();
+        int expand = Math.Max(0, expandPx);
+        for (int i = 0; i < rawRects.Count; i++)
         {
-            var r = _dirtyRects[i];
+            var r = rawRects[i];
             if (expand > 0)
             {
                 int left = Math.Max(0, r.Left - expand);
                 int top = Math.Max(0, r.Top - expand);
-                int right = Math.Min(_width, r.Right + expand);
-                int bottom = Math.Min(_height, r.Bottom + expand);
+                int right = Math.Min(width, r.Right + expand);
+                int bottom = Math.Min(height, r.Bottom + expand);
                 r = new Rectangle(left, top, right - left, bottom - top);
             }
-            if (r.Width > 0 && r.Height > 0)
+            else
             {
-                _consolidatedScratch.Add(r);
+                r = Rectangle.Intersect(r, new Rectangle(0, 0, width, height));
+            }
+            if (r.Width > 0 && r.Height > 0)
+                dst.Add(r);
+        }
+
+        if (dst.Count > 1)
+        {
+            bool merged = true;
+            while (merged && dst.Count > 1)
+            {
+                merged = false;
+                for (int i = 0; i < dst.Count - 1 && !merged; i++)
+                {
+                    for (int j = i + 1; j < dst.Count; j++)
+                    {
+                        var r1 = dst[i];
+                        var r2 = dst[j];
+                        var inflated = Rectangle.Inflate(r1, 16, 16);
+                        if (inflated.IntersectsWith(r2))
+                        {
+                            dst[i] = Rectangle.Union(r1, r2);
+                            dst.RemoveAt(j);
+                            merged = true;
+                            break;
+                        }
+                    }
+                }
             }
         }
 
+        long area = 0;
+        for (int i = 0; i < dst.Count; i++)
+            area += (long)dst[i].Width * dst[i].Height;
+        return area;
+    }
+
+    private unsafe void CopyDirtyRegionsPartial(ID3D11Texture2D tex)
+    {
         if (_consolidatedScratch.Count == 0) return;
 
         for (int i = 0; i < _consolidatedScratch.Count; i++)

@@ -13,16 +13,35 @@ RemoteDesk 採用 **「LAN 區網 TCP 直連 ＋ WAN 純 P2P IPv4 UDP 穿透」*
 ## 核心特色
 
 - **LAN / WAN 雙模自動切換**：同區域網路透過 UDP 廣播探測並嚴格校驗遠端 `HostId`（防私網撞號）建立高速 TCP 直連；跨外網時經由中央 Signaling 協助多網卡 STUN / ICE 雙向打洞（支援 Multi-WAN / CGNAT `prflx` 穿透），畫面與操作 100% 端對端直連。
-- **硬體編解碼＋零配置 60 FPS 串流管線**：整合 DXGI Desktop Duplication、Media Foundation 硬體視訊編解碼、LZ4 零配置壓縮、SIMD 解碼、雙階段增量 `MoveRectangle` 與 Direct3D SwapChain 繪製，徹底解除 UI 執行緒阻塞。
+- **硬體 H.264/HEVC 零拷貝＋無損銳利文字混合管線**：結合 DXGI Desktop Duplication、Media Foundation 硬體 H.264（次選 HEVC）與自訂 SIMD 無損 **`Lz4Delta`** 混合編碼——畫面變動達 `>= 12%` 自動啟用 GPU 零拷貝硬體 H.264 串流，靜態／文字與局部停頓後自動補送無損銳利方塊；控制端透過 **`D3D11ZeroCopyPresenter`**（3 槽共享 GPU 紋理直傳，略過 CPU 讀回）、D3D11 局部 Dirty-Box 上傳與 BT.709 色彩同步直接呈現，預設即為 60 FPS。
 - **低延遲遠端系統音效串流（WASAPI + Opus）**：以 WASAPI Loopback 擷取被控端系統音訊，透過 48 kHz 立體聲 Opus（20 ms 幀長、支援 `48k 省流`／`64k 平衡`／`96k 高清` 即時切換）、400 ms 靜音閘門、In-Band FEC + PLC 封包遺失補償與自適應 Jitter Buffer 傳輸；外網採獨立加密 UDP 資料報（`TypeAudioDatagram` + 防重放）避免阻塞影像與操控，內建深色現代化彈出音量滑桿與音質切換面板。
-- **雙通道優先排程與長時穩定 P2P**：`ReliableUdpStream` 與 `SecureChannel` 實作控制通道／影像通道／音訊通道隔離、選擇性確認（SACK）、RFC 6298 SRTT/RTO 估算與 Token Bucket 節流；高畫質滿載或 1%–3% 掉包環境下鍵鼠操控依然跟手，`P2PPathMonitor` 支援網卡斷線無縫路徑切換與長時不中斷監控（Signaling 協調票證過期不中斷健康直連通道）。
+- **弱網抗掉包傳輸＋高跟手度操控**：`ReliableUdpStream` 與 `SecureChannel` 實作控制／影像／音訊通道完全隔離，搭配 **GF(256)/XOR 前向糾錯（FEC）**、**1-RTT Fast NACK**、SACK、**BBR 風格延遲自適應擁塞控制（`WanCongestionController`）** 與去固定節流的高回報率滑鼠事件合併（`InputCoalescer`）；高掉包或抖動環境下依舊流暢，`P2PPathMonitor` 支援毫秒級網卡切換與長時穩定監控（Signaling 協調票證過期不中斷健康直連通道）。
 - **免帳號公私鑰身分與端對端加密**：無須註冊 Email 或雲端帳號；首次啟動以 Windows **DPAPI** 保護本機 **ECDSA P-256** 裝置金鑰，每次連線以 **ECDH P-256 + HKDF + AES-256-GCM** 動態協商獨立會話金鑰，並提供 **6 位數安全確認碼（SAS）** 供雙方口頭核對以防範中間人攻擊（MITM）。
-- **專為 Windows 10/11 深度打造**：完整支援繁體中文／日文輸入法（IME）狀態與候選字游標位置同步、多螢幕一鍵切換、全螢幕、雙向剪貼簿同步、熱鍵穿透（`Alt+Tab`、`Win` 鍵）、無人值守總開關、可信裝置管理、管理員權限重新啟動（操作 UAC 視窗）與多實例 `--profile` 隔離。
+- **專為 Windows 10/11 深度打造**：完整支援繁體中文／日文輸入法（IME）狀態與候選字游標位置同步、多螢幕一鍵切換、全螢幕、雙向剪貼簿同步、熱鍵穿透（`Alt+Tab`、`Win` 鍵）、自訂深色連線轉圈與狀態提示對話框、無人值守總開關、可信裝置管理、管理員權限重新啟動（操作 UAC 視窗）與多實例 `--profile` 隔離。
 - **自動版本相容檢查**：內建伺服器版本政策檢查（`GET /api/version` 與 `HTTP 426 Upgrade Required`），新版本發布或遇重大協定更新時主動顯示安全更新提醒視窗並提供經 HTTPS 驗證的官方下載連結。
 
 ---
 
-## v2.1.0 效能與穩定度實測對比
+## 效能與穩定度實測對比
+
+### v2.2.1 弱網抗掉包、GPU 零拷貝與銳利文字實測（對照 `v2.2.0` 基線）
+
+於相同 Windows 11 / .NET 9 Release 基準環境（Intel UHD Graphics）量測：
+
+| 測試情境 | 關鍵指標 | v2.2.0 基線 | v2.2.1 優化後 | 改善幅度 |
+|---|---|---:|---:|---:|
+| **高掉包弱網（10% 隨機 + 1.5% 突發、40ms RTT / 25ms 抖動）** | 有效吞吐量（Goodput） | 3.85 Mbps | **9.88 Mbps** | **2.57× (+156.6%)** |
+| **高掉包弱網（同上）** | P95 幀延遲 / RTO 超時 | 350.3 ms (2 RTO) | **173.7 ms (0 RTO)** | **-50.4% (0 超時)** |
+| **WAN 10 Mbps / 50ms / 1% 掉包 1080p60** | 實際 FPS / P95 幀間隔 | 11.3 FPS / 291.2 ms | **17.6 FPS / 94.9 ms** | **+55.8% / -67.4%** |
+| **WAN 10 Mbps / 50ms / 1% 掉包 1080p60** | 每幀託管記憶體配置 | 735.1 KB | **137.0 KB** | **-81.4%** |
+| **1080p 銳利文字／程式碼介面（`Lz4Delta`）** | 單幀編解碼耗時 / 畫質 | 5.23 ms | **0.83 ms（PSNR = ∞）** | **6.34× 快（無損）** |
+| **D3D11 局部 Dirty-Box 上傳（16×64×64 更新）** | GPU 上傳頻寬 | 8.29 MB | **262 KB（1.065 ms）** | **-96.8% PCIe 流量** |
+| **網卡中斷無縫路徑切換** | 切換完成耗時 | 152.0 ms | **74.8 ms** | **2.03× 快** |
+| **2.5 秒短暫斷網自動復原** | 首幀恢復耗時 | 160.8 ms | **125.6 ms** | **-21.9% (100% 復原)** |
+
+> **說明**：在乾淨區網（1 Gbps LAN、0% 掉包）下自 `v2.1.0` 起即已達 60 FPS 上限，`v2.2.1` 的顯著體感差距主要體現在**跨外網／不穩定 Wi-Fi 掉包場景、銳利文字無損顯示、高回報率滑鼠操控與 GPU 零拷貝資源節省**，且需控制端與被控端皆升級至 `v2.2.1` 以協商啟用新傳輸與編碼能力。
+
+### v2.1.0 基礎架構重構對比（對照 `v2.0.2`）
 
 於相同 Windows 11 / .NET 9 Release 基準套件與真實管線下量測（`v2.0.2` 重構前 vs `v2.1.0` 重構後）：
 
@@ -117,6 +136,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build-installer.
 ```text
 RemoteDesk/
 ├── RemoteDesk.sln                  # .NET 9 方案檔
+├── assets/                         # 品牌 Logo 與視覺資產
 ├── installer/                      # WiX Toolset v4 安裝封裝定義與自動化腳本
 │   ├── Bundle.wxs                  # Burn Bootstrapper（自動偵測並補齊 .NET 9 Desktop Runtime）
 │   ├── Package.wxs                 # MSI 安裝元件、檔案關聯與捷徑定義
@@ -124,24 +144,32 @@ RemoteDesk/
 ├── src/
 │   ├── RemoteDesk/                 # 主程式（.NET 9 WinForms, x64）
 │   │   ├── Audio/                  # WASAPI Loopback 擷取／播放、Opus 編解碼、重取樣與自適應 Jitter Buffer
-│   │   ├── Common/                 # 設定、協定、SecureChannel、Lz4Codec、MfVideoCodec、裝置身分與自適應解析度
-│   │   ├── Controls/               # 深色主題自繪卡片、現代化音量滑桿彈出面板（AudioControlPopup）與向量圖示
-│   │   ├── Host/                   # 被控端（DXGI 擷取、FrameEncoder、輸入注入、IME 與存取核准）
+│   │   ├── Common/                 # 設定、協定、SecureChannel、Lz4Codec、FastScreenTileCodec、MfVideoCodec 與裝置身分
+│   │   ├── Controls/               # 深色自繪卡片、連線轉圈／提示對話框（ConnectingDialog / DarkNoticeDialog）與音量彈出面板
+│   │   ├── Host/                   # 被控端（DXGI 擷取、FrameEncoder、自適應解析度、輸入注入、IME 與存取核准）
 │   │   ├── Native/                 # Win32 P/Invoke（Input、IME、DWM / DXGI）
-│   │   ├── Net/                    # LAN 探索、SignalingClient (DoH/WSS)、Multi-NIC/STUN、ICE、ReliableUdpStream、P2PPathMonitor
-│   │   ├── Viewer/                 # 控制端（DesktopCanvas、FrameDecoder、KeyboardHook、IME 同步）
+│   │   ├── Net/                    # LAN 探索、SignalingClient (DoH/WSS)、STUN/ICE、ReliableUdpStream、WanFecEngine、WanCongestionController、InputCoalescer 與 P2PPathMonitor
+│   │   ├── Viewer/                 # 控制端（DesktopCanvas、D3D11ZeroCopyPresenter、FrameDecoder、KeyboardHook、IME 同步）
 │   │   ├── MainForm.cs             # 主介面、在線狀態、系統匣與版本更新提醒視窗
 │   │   ├── ConnectionHistoryForm.cs# 連線紀錄檢視
 │   │   ├── SettingsForm.cs         # 本機設定、無人值守、畫質模式、音訊傳輸、VPN 策略與「關於本機」版本資訊
 │   │   └── Program.cs              # 程式進入點與 CLI 參數處理
 │   └── RemoteDesk.Installer/       # 獨立圖形化安裝程式引擎專案
 └── tests/
-    └── RemoteDesk.Tests/           # xUnit 自動化單元與回歸測試（協定、加密、音訊串流、編解碼、雙通道 SACK、ICE 與 UI）
+    └── RemoteDesk.Tests/           # xUnit 自動化單元與回歸測試（協定、加密、FEC/擁塞控制、GPU 零拷貝、音訊串流、編解碼與 UI）
 ```
 
 ---
 
 ## 版本更新紀錄
+
+### v2.2.1
+- **自訂弱網抗掉包傳輸引擎（FEC + Fast NACK + BBR 擁塞控制）**：新增 `WanFecEngine`（GF(256) / XOR 自適應前向糾錯）、1-RTT Fast NACK 與 `WanCongestionController`（BBR 風格延遲感知 pacing 與頻寬估測）；10% 隨機 + 1.5% 突發掉包弱網下有效吞吐量提升 `2.57×`、P95 延遲降低 `50.4%` 且 RTO 超時歸零，網卡斷線切換速度提升 `2.03×`（`74.8 ms`）。
+- **GPU 零拷貝呈現與無損銳利文字混合編碼**：
+  - 控制端新增 `D3D11ZeroCopyPresenter`（3 槽 `ResourceOptionFlags.Shared` GPU 紋理池），硬體 H.264/HEVC 解碼後直接於 GPU 內 `VideoProcessorBlt` 畫上 `DesktopCanvas` SwapChain，略過每幀 8.29 MB CPU 讀回；方塊模式改用 D3D11 局部 Dirty-Box `UpdateSubresource`（`-96.8%` PCIe 流量）。
+  - 新增 SIMD 無損 `FastScreenTileCodec`（`Lz4Delta`），1080p 文字與介面編解碼提速 `6.34×`（`0.83 ms`、PSNR = ∞）；降低硬體 H.264/HEVC 啟動門檻至 12% 畫面變動並同步 BT.709 色彩空間，局部停頓後自動補送無損文字銳化；預設幀率提升至 **60 FPS**。
+- **操作延遲與手感優化**：導入 `InputCoalescer` 移除原本固定 8 ms（125 Hz）的滑鼠移動節流，高回報率滑鼠在通道閒置時零等待直發，僅於擁塞時智慧合併同向移動事件。
+- **全新自訂深色連線轉圈與提示對話框**：建立連線時不再彈出原生系統視窗，改以居中深色圓角卡片 **`ConnectingDialog`** 顯示動態旋轉圓環、即時連線進度與取消按鈕；連線錯誤與狀態通知同步統一改為同風格 **`DarkNoticeDialog`** 置中彈窗，移除主畫面頂部容易折行的文字橫幅。
 
 ### v2.2.0
 - **低延遲系統音效串流模組**：導入 WASAPI Loopback 系統音訊擷取與播放、純託管 Opus（`Concentus` 48 kHz Stereo、20 ms 幀長、In-Band FEC + PLC）、400 ms 靜音閘門（無聲零頻寬消耗）與自適應 Jitter Buffer；外網採用獨立 AES-256-GCM 加密 UDP 資料報（`TypeAudioDatagram` + 防重放視窗）絕不阻塞影像與鍵鼠操作，區網自動相容 TCP 傳輸，並於「設定」新增音訊預設選項（開啟音效、位元率、自動靜音等）。

@@ -231,7 +231,7 @@ internal sealed class RemoteAddressInput : Panel
                 if (_isLoading != value)
                 {
                     _isLoading = value;
-                    Cursor = value ? Cursors.WaitCursor : Cursors.Hand;
+                    Cursor = value ? Cursors.Default : Cursors.Hand;
                     Invalidate();
                 }
             }

@@ -42,11 +42,39 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
     public const byte TypeControlData = 0x06;
     public const byte TypeControlAck = 0x07;
     public const byte TypeAudioDatagram = 0x08;
+    public const byte TypeFecParity = 0x09;
+    public const byte TypeFastNack = 0x0A;
 
     private AudioDatagramHandler? _audioDatagramHandler;
     private uint _nextAudioDatagramSeq;
     private long _audioDatagramsSent;
     private long _audioDatagramsReceived;
+
+    // 協商能力旗標（未協商時保持 false，完整維持舊版相容行為）
+    private bool _supportsUdpFec;
+    private bool _supportsAdaptiveLossTransport;
+    private bool _supportsFastNackAndFrameBoundary;
+
+    private readonly WanCongestionController _congestionController = new();
+    private readonly WanFecEncoder _fecEncoder = new(WanFecEngine.FlagLaneVideo);
+    private readonly WanFecDecoder _fecDecoder = new();
+    private uint _nextFecParitySeq = 1;
+    private long _fecParityPacketsSent;
+    private long _fecParityPacketsReceived;
+    private long _fecPacketsRecovered;
+    private long _fastNacksSent;
+    private long _fastNacksReceived;
+
+    private readonly ConcurrentQueue<SentPacketInfo> _fecParityQueue = new();
+    private int _fecParityQueueCount;
+    private readonly AutoResetEvent _pacerWakeEvent = new(false);
+    private readonly WaitHandle[] _pacerWaitHandles;
+    private uint _lastVideoSeqPaced;
+
+    // 接收端 FEC Holdoff / FastNACK 防重傳風暴狀態
+    private readonly object _nackLock = new();
+    private readonly Dictionary<uint, long> _pendingNackHoldoffs = new();
+    private readonly Dictionary<uint, long> _fastNackSentTs = new();
 
     private Socket _socket;
     private bool _ownsSocket;
@@ -85,7 +113,7 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
     // 雙通道獨立狀態：Lane 1 (Video) 與 Lane 0 (Control)
     private readonly LaneState _videoLane;
     private readonly LaneState _ctrlLane;
-    private readonly Channel<SentPacketInfo> _videoPaceChannel = Channel.CreateBounded<SentPacketInfo>(new BoundedChannelOptions(32)
+    private readonly Channel<SentPacketInfo> _videoPaceChannel = Channel.CreateBounded<SentPacketInfo>(new BoundedChannelOptions(512)
     {
         SingleReader = true,
         SingleWriter = false,
@@ -214,6 +242,9 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
         public int Length { get; }
         public int PayloadLength { get; }
         public int CountedLost;
+        public int CountedWireInflight;
+        public bool IsFecParity { get; init; }
+        public uint FecGroupEndSeq { get; init; }
 
         public long FirstSentTs
         {
@@ -310,6 +341,7 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
         public uint HeadSeq = 1;
         public uint TailSeq = 1;
         public int InFlightCount;
+        public int WireInFlightCount;
         public uint NextSendSeq = 1;
         public uint HighestAckReceived = 1;
         public int DuplicateAckCount;
@@ -342,6 +374,8 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
             var existing = Slots[idx];
             if (existing != null)
             {
+                if (Interlocked.Exchange(ref existing.CountedWireInflight, 0) == 1)
+                    WireInFlightCount--;
                 existing.Unpin();
                 InFlightCount--;
             }
@@ -361,6 +395,8 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                 return false;
             Slots[idx] = null;
             InFlightCount--;
+            if (Interlocked.Exchange(ref info.CountedWireInflight, 0) == 1)
+                WireInFlightCount--;
             while (HeadSeq != TailSeq && Slots[(int)(HeadSeq & (uint)Mask)] == null)
             {
                 HeadSeq = unchecked(HeadSeq + 1);
@@ -400,8 +436,10 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
 
         private readonly IntPtr _timerHandle;
         private readonly IntPtr _cancelHandle;
+        private readonly IntPtr _wakeHandle;
         private readonly IntPtr[] _waitHandles;
         private readonly ManualResetEventSlim _fallbackCancel = new(false);
+        private readonly AutoResetEvent _fallbackWake = new(false);
         private readonly bool _useNative;
         private int _disposed;
 
@@ -442,16 +480,19 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                         timer = CreateWaitableTimerExW(IntPtr.Zero, null, CREATE_WAITABLE_TIMER_MANUAL_RESET, TIMER_ALL_ACCESS);
                     }
                     IntPtr cancelEvt = CreateEventW(IntPtr.Zero, true, false, null);
-                    if (timer != IntPtr.Zero && cancelEvt != IntPtr.Zero)
+                    IntPtr wakeEvt = CreateEventW(IntPtr.Zero, false, false, null);
+                    if (timer != IntPtr.Zero && cancelEvt != IntPtr.Zero && wakeEvt != IntPtr.Zero)
                     {
                         _timerHandle = timer;
                         _cancelHandle = cancelEvt;
-                        _waitHandles = new[] { timer, cancelEvt };
+                        _wakeHandle = wakeEvt;
+                        _waitHandles = new[] { timer, cancelEvt, wakeEvt };
                         _useNative = true;
                         return;
                     }
                     if (timer != IntPtr.Zero) CloseHandle(timer);
                     if (cancelEvt != IntPtr.Zero) CloseHandle(cancelEvt);
+                    if (wakeEvt != IntPtr.Zero) CloseHandle(wakeEvt);
                 }
                 catch { }
             }
@@ -468,21 +509,31 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                 long dueTime100Ns = -Math.Max(1_000L, (long)(microseconds * 10.0));
                 if (SetWaitableTimer(_timerHandle, ref dueTime100Ns, 0, IntPtr.Zero, IntPtr.Zero, false))
                 {
-                    uint res = WaitForMultipleObjects(2, _waitHandles, false, INFINITE);
-                    return res == 0 && !ct.IsCancellationRequested && Volatile.Read(ref _disposed) == 0;
+                    uint res = WaitForMultipleObjects(3, _waitHandles, false, INFINITE);
+                    return (res == 0 || res == 2) && !ct.IsCancellationRequested && Volatile.Read(ref _disposed) == 0;
                 }
             }
 
             try
             {
                 int ms = Math.Max(1, (int)Math.Ceiling(microseconds / 1000.0));
-                _fallbackCancel.Wait(ms, ct);
-                return !ct.IsCancellationRequested && !_fallbackCancel.IsSet;
+                int idx = WaitHandle.WaitAny(new[] { _fallbackCancel.WaitHandle, _fallbackWake, ct.WaitHandle }, ms);
+                return (idx == WaitHandle.WaitTimeout || idx == 1) && !ct.IsCancellationRequested && !_fallbackCancel.IsSet;
             }
             catch
             {
                 return false;
             }
+        }
+
+        public void Wake()
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            if (_useNative && _wakeHandle != IntPtr.Zero)
+            {
+                try { SetEvent(_wakeHandle); } catch { }
+            }
+            try { _fallbackWake.Set(); } catch { }
         }
 
         public void Cancel()
@@ -500,7 +551,9 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
             Cancel();
             if (_timerHandle != IntPtr.Zero) CloseHandle(_timerHandle);
             if (_cancelHandle != IntPtr.Zero) CloseHandle(_cancelHandle);
+            if (_wakeHandle != IntPtr.Zero) CloseHandle(_wakeHandle);
             _fallbackCancel.Dispose();
+            _fallbackWake.Dispose();
         }
     }
 
@@ -517,6 +570,7 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
 
         _videoLane = new LaneState(isControlLane: false, VideoRingCapacity);
         _ctrlLane = new LaneState(isControlLane: true, ControlRingCapacity);
+        _pacerWaitHandles = new WaitHandle[] { _pacerWakeEvent, _cts.Token.WaitHandle };
 
         ConfigureUdpSocket(_socket);
 
@@ -539,6 +593,27 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
     }
 
     public bool IsDualLaneActive => Volatile.Read(ref _dualLaneActive);
+    public bool SupportsUdpFec => Volatile.Read(ref _supportsUdpFec);
+    public bool SupportsAdaptiveLossTransport => Volatile.Read(ref _supportsAdaptiveLossTransport);
+    public bool SupportsFastNackAndFrameBoundary => Volatile.Read(ref _supportsFastNackAndFrameBoundary);
+    public long FecParityPacketsSent => Interlocked.Read(ref _fecParityPacketsSent);
+    public long FecParityPacketsReceived => Interlocked.Read(ref _fecParityPacketsReceived);
+    public long FecPacketsRecovered => Interlocked.Read(ref _fecPacketsRecovered);
+    public long FastNacksSent => Interlocked.Read(ref _fastNacksSent);
+    public long FastNacksReceived => Interlocked.Read(ref _fastNacksReceived);
+    internal WanCongestionController CongestionController => _congestionController;
+
+    internal void ConfigureNegotiatedCapabilities(ProtocolCapabilities caps)
+    {
+        bool fec = (caps & ProtocolCapabilities.UdpFec) != 0;
+        bool adaptive = (caps & ProtocolCapabilities.AdaptiveLossTransport) != 0;
+        bool fastNack = (caps & ProtocolCapabilities.FastNackAndFrameBoundary) != 0;
+
+        Volatile.Write(ref _supportsUdpFec, fec);
+        Volatile.Write(ref _supportsAdaptiveLossTransport, adaptive);
+        Volatile.Write(ref _supportsFastNackAndFrameBoundary, fastNack);
+        _congestionController.IsEnabled = adaptive;
+    }
 
     public void ActivateDualLaneTransport(bool enableSack)
     {
@@ -671,10 +746,10 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
         }
     }
 
-    // 診斷監控指標 (聚合 Lane 0 + Lane 1；CurrentInflightPackets 對應視訊視窗占用量)
+    // 診斷監控指標 (聚合 Lane 0 + Lane 1；CurrentInflightPackets 對應實際已送出未確認之視訊在途封包數)
     public int CurrentInflightPackets
     {
-        get { lock (_videoLane.InFlightLock) return _videoLane.InFlightCount; }
+        get { lock (_videoLane.InFlightLock) return _videoLane.WireInFlightCount; }
     }
     public int MaxInflightPackets => Volatile.Read(ref _effectiveMaxWindow);
     public long TotalPacketsSent => Interlocked.Read(ref _totalPacketsSent);
@@ -791,6 +866,8 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
         get
         {
             double healthy = Volatile.Read(ref _dynamicHealthyPaceBps);
+            if (SupportsAdaptiveLossTransport)
+                return _congestionController.GetTargetPaceBytesPerSec(healthy);
             return IsRecentLossActive(out _) ? ComputeAdaptiveLossyPaceBps(healthy) : healthy;
         }
     }
@@ -867,37 +944,53 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
 
     private void UpdateDynamicVideoWindow()
     {
-        double estBps = Volatile.Read(ref _estimatedDeliveryBps);
-        double srttMs = Volatile.Read(ref _srttMs);
-        bool recentLoss = IsRecentLossActive(out _);
         int nextWin;
-        if (!recentLoss)
+        if (SupportsAdaptiveLossTransport)
         {
-            Volatile.Write(ref _rtoBackoffScale, 1.0);
-            Volatile.Write(ref _hasRtoInLossEpisode, 0);
-            Volatile.Write(ref _rtoInLossEpisodeCount, 0);
-            if (estBps > 0 && srttMs > 0)
+            nextWin = _congestionController.GetTargetWindowPackets(
+                MaxPayloadSize + HeaderSize + UdpIpOverheadBytes,
+                MaxWindowSize,
+                MaxDynamicWindowSize);
+            if (!IsRecentLossActive(out _))
             {
-                double bdpPackets = (estBps * (srttMs / 1000.0)) / (MaxPayloadSize + HeaderSize + UdpIpOverheadBytes);
-                nextWin = Math.Clamp((int)Math.Ceiling(bdpPackets * 1.5), MaxWindowSize, MaxDynamicWindowSize);
+                Volatile.Write(ref _rtoBackoffScale, 1.0);
+                Volatile.Write(ref _hasRtoInLossEpisode, 0);
+                Volatile.Write(ref _rtoInLossEpisodeCount, 0);
             }
-            else
-            {
-                nextWin = MaxWindowSize;
-            }
-        }
-        else if (Volatile.Read(ref _hasRtoInLossEpisode) != 0)
-        {
-            double bdpPackets = (estBps > 0 && srttMs > 0)
-                ? (estBps * (srttMs / 1000.0)) / (MaxPayloadSize + HeaderSize + UdpIpOverheadBytes)
-                : 0.0;
-            nextWin = bdpPackets > 0.0
-                ? Math.Clamp((int)Math.Ceiling(bdpPackets * 1.5), 48, 128)
-                : 64;
         }
         else
         {
-            nextWin = 128;
+            double estBps = Volatile.Read(ref _estimatedDeliveryBps);
+            double srttMs = Volatile.Read(ref _srttMs);
+            bool recentLoss = IsRecentLossActive(out _);
+            if (!recentLoss)
+            {
+                Volatile.Write(ref _rtoBackoffScale, 1.0);
+                Volatile.Write(ref _hasRtoInLossEpisode, 0);
+                Volatile.Write(ref _rtoInLossEpisodeCount, 0);
+                if (estBps > 0 && srttMs > 0)
+                {
+                    double bdpPackets = (estBps * (srttMs / 1000.0)) / (MaxPayloadSize + HeaderSize + UdpIpOverheadBytes);
+                    nextWin = Math.Clamp((int)Math.Ceiling(bdpPackets * 1.5), MaxWindowSize, MaxDynamicWindowSize);
+                }
+                else
+                {
+                    nextWin = MaxWindowSize;
+                }
+            }
+            else if (Volatile.Read(ref _hasRtoInLossEpisode) != 0)
+            {
+                double bdpPackets = (estBps > 0 && srttMs > 0)
+                    ? (estBps * (srttMs / 1000.0)) / (MaxPayloadSize + HeaderSize + UdpIpOverheadBytes)
+                    : 0.0;
+                nextWin = bdpPackets > 0.0
+                    ? Math.Clamp((int)Math.Ceiling(bdpPackets * 1.5), 48, 128)
+                    : 64;
+            }
+            else
+            {
+                nextWin = 128;
+            }
         }
 
         int prev = Interlocked.Exchange(ref _effectiveMaxWindow, nextWin);
@@ -1233,6 +1326,12 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
             await _videoLane.WriteLock.WaitAsync(lockCt).ConfigureAwait(false);
             try
             {
+                bool useFec = SupportsUdpFec;
+                int maxChunk = useFec ? WanFecEngine.MaxProtectedPayloadSize : MaxPayloadSize;
+                List<FecParityPacket>? fecOut = useFec ? new List<FecParityPacket>(WanFecEngine.MaxGroupM) : null;
+                uint lastSeqWritten = 0;
+                bool wroteAny = false;
+
                 int total = buffer.Length;
                 int offset = 0;
 
@@ -1258,19 +1357,22 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                         throw new ObjectDisposedException(nameof(ReliableUdpStream));
                     }
 
-                    int chunkSize = Math.Min(total - offset, MaxPayloadSize);
+                    int chunkSize = Math.Min(total - offset, maxChunk);
                     int packetLen = HeaderSize + chunkSize;
                     byte[] pooledBuf = ArrayPool<byte>.Shared.Rent(packetLen);
 
                     uint seq = _videoLane.NextSendSeq++;
                     uint ack = Volatile.Read(ref _videoLane.NextExpectedRecvSeq);
                     WriteHeader(pooledBuf.AsSpan(0, HeaderSize), TypeData, CurrentPathTag(), seq, ack, (ushort)chunkSize);
-                    buffer.Span.Slice(offset, chunkSize).CopyTo(pooledBuf.AsSpan(HeaderSize, chunkSize));
+                    ReadOnlySpan<byte> chunkSpan = buffer.Span.Slice(offset, chunkSize);
+                    chunkSpan.CopyTo(pooledBuf.AsSpan(HeaderSize, chunkSize));
 
                     var info = new SentPacketInfo(seq, pooledBuf, packetLen, chunkSize, markSentNow: false);
+                    bool firstInFlight;
                     lock (_videoLane.InFlightLock)
                     {
                         _videoLane.AddInFlightLocked(seq, info);
+                        firstInFlight = _videoLane.InFlightCount == 1;
                     }
 
                     if (info.TryPin(out _))
@@ -1287,7 +1389,39 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                         }
                     }
 
+                    lastSeqWritten = seq;
+                    wroteAny = true;
+
+                    if (useFec && fecOut != null)
+                    {
+                        var (targetK, targetM) = _congestionController.GetRecommendedFecParams();
+                        if (targetM > 0 || _fecEncoder.HasPendingPackets)
+                        {
+                            _fecEncoder.AddDataPacket(seq, chunkSpan, targetK, targetM, fecOut);
+                            if (fecOut.Count > 0)
+                            {
+                                EnqueueFecParityPackets(fecOut, seq);
+                                fecOut.Clear();
+                            }
+                        }
+                    }
+
+                    _pacerWakeEvent.Set();
+                    if (firstInFlight)
+                        _rtoTimer.Wake();
+
                     offset += chunkSize;
+                }
+
+                // 影格邊界立即沖刷剩餘 FEC 群組，避免尾端單/小影格等待未來影格
+                if (useFec && wroteAny && fecOut != null && _fecEncoder.HasPendingPackets)
+                {
+                    _fecEncoder.Flush(fecOut);
+                    if (fecOut.Count > 0)
+                    {
+                        EnqueueFecParityPackets(fecOut, lastSeqWritten);
+                        fecOut.Clear();
+                    }
                 }
             }
             finally
@@ -1300,6 +1434,48 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
         {
             ExitCaller();
         }
+    }
+
+    private void EnqueueFecParityPackets(List<FecParityPacket> parities, uint groupEndSeq)
+    {
+        if (_disposed || _cts.IsCancellationRequested || parities.Count == 0)
+        {
+            foreach (var p in parities) p.Dispose();
+            return;
+        }
+
+        uint ack = Volatile.Read(ref _videoLane.NextExpectedRecvSeq);
+        byte pathTag = CurrentPathTag();
+
+        for (int i = 0; i < parities.Count; i++)
+        {
+            var fp = parities[i];
+            try
+            {
+                if (Volatile.Read(ref _fecParityQueueCount) >= 256 || fp.Length > MaxPayloadSize)
+                    continue;
+
+                int packetLen = HeaderSize + fp.Length;
+                byte[] pktBuf = ArrayPool<byte>.Shared.Rent(packetLen);
+                uint fecSeq = Interlocked.Increment(ref _nextFecParitySeq);
+                WriteHeader(pktBuf.AsSpan(0, HeaderSize), TypeFecParity, pathTag, fecSeq, ack, (ushort)fp.Length);
+                fp.Span.CopyTo(pktBuf.AsSpan(HeaderSize, fp.Length));
+
+                var parityInfo = new SentPacketInfo(fecSeq, pktBuf, packetLen, fp.Length, markSentNow: false)
+                {
+                    IsFecParity = true,
+                    FecGroupEndSeq = groupEndSeq
+                };
+                _fecParityQueue.Enqueue(parityInfo);
+                Interlocked.Increment(ref _fecParityQueueCount);
+            }
+            finally
+            {
+                fp.Dispose();
+            }
+        }
+
+        _pacerWakeEvent.Set();
     }
 
     public override async Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct)
@@ -1320,16 +1496,64 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
         var token = _cts.Token;
         long writePacingUs = 0;
         double pendingDebitBytes = 0.0;
+        List<FecParityPacket>? idleFecOut = null;
 
         try
         {
             while (!token.IsCancellationRequested && !_disposed)
             {
-                if (!reader.TryRead(out var info))
+                SentPacketInfo? info = null;
+                bool isParity = false;
+
+                if (_fecParityQueue.TryPeek(out var peekParity) &&
+                    (!reader.TryPeek(out _) || !IsSeqBefore(_lastVideoSeqPaced, peekParity.FecGroupEndSeq)))
                 {
-                    if (!reader.WaitToReadAsync(token).AsTask().GetAwaiter().GetResult())
-                        break;
-                    continue;
+                    if (_fecParityQueue.TryDequeue(out info))
+                    {
+                        Interlocked.Decrement(ref _fecParityQueueCount);
+                        isParity = true;
+                    }
+                }
+
+                if (info == null)
+                {
+                    if (reader.TryRead(out var videoInfo))
+                    {
+                        info = videoInfo;
+                        isParity = false;
+                    }
+                    else if (_fecParityQueue.TryDequeue(out var fallbackParity))
+                    {
+                        Interlocked.Decrement(ref _fecParityQueueCount);
+                        info = fallbackParity;
+                        isParity = true;
+                    }
+                    else
+                    {
+                        if (SupportsUdpFec && _fecEncoder.HasPendingPackets)
+                        {
+                            long openedTs = _fecEncoder.GroupOpenedTimestamp;
+                            if (openedTs != 0 && Stopwatch.GetElapsedTime(openedTs).TotalMilliseconds >= 4.0)
+                            {
+                                idleFecOut ??= new List<FecParityPacket>(WanFecEngine.MaxGroupM);
+                                idleFecOut.Clear();
+                                _fecEncoder.Flush(idleFecOut);
+                                if (idleFecOut.Count > 0)
+                                {
+                                    EnqueueFecParityPackets(idleFecOut, _lastVideoSeqPaced);
+                                    idleFecOut.Clear();
+                                    continue;
+                                }
+                            }
+                            if (WaitHandle.WaitAny(_pacerWaitHandles, 2) == 1)
+                                break;
+                            continue;
+                        }
+
+                        if (WaitHandle.WaitAny(_pacerWaitHandles, 50) == 1)
+                            break;
+                        continue;
+                    }
                 }
 
                 try
@@ -1337,11 +1561,12 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                     if (_disposed || token.IsCancellationRequested)
                         break;
 
-                    // 若此封包已被快速重傳或已移除，跳過不再重複步調
-                    if (info.FirstSentTs != 0)
+                    // 若此資料封包已被快速重傳或已移除，跳過不再重複步調
+                    if (!isParity && info.FirstSentTs != 0)
                         continue;
 
                     int packetLen = info.Length;
+                    bool adaptiveLossActive = SupportsAdaptiveLossTransport;
                     bool recentLoss = IsRecentLossActive(out long lastLossTs);
                     if (!recentLoss)
                     {
@@ -1353,7 +1578,7 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                     }
 
                     double healthyPaceBps = Volatile.Read(ref _dynamicHealthyPaceBps);
-                    if (recentLoss)
+                    if (recentLoss && !adaptiveLossActive)
                     {
                         healthyPaceBps = HealthyPaceBytesPerSec;
                         Volatile.Write(ref _dynamicHealthyPaceBps, healthyPaceBps);
@@ -1371,12 +1596,26 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                         }
                     }
 
-                    double paceBytesPerSec = recentLoss
-                        ? ComputeAdaptiveLossyPaceBps(healthyPaceBps)
-                        : healthyPaceBps;
-                    double maxBurst = recentLoss
-                        ? PacingBurstBytes
-                        : Math.Clamp(paceBytesPerSec * 0.003, PacingBurstBytes, MaxHealthyBurstBytes);
+                    double paceBytesPerSec;
+                    double maxBurst;
+                    if (adaptiveLossActive)
+                    {
+                        paceBytesPerSec = _congestionController.GetTargetPaceBytesPerSec(healthyPaceBps);
+                        bool isDrain = _congestionController.State == WanCongestionState.Drain;
+                        maxBurst = isDrain
+                            ? PacingBurstBytes
+                            : Math.Clamp(paceBytesPerSec * 0.003, PacingBurstBytes, MaxHealthyBurstBytes);
+                    }
+                    else
+                    {
+                        paceBytesPerSec = recentLoss
+                            ? ComputeAdaptiveLossyPaceBps(healthyPaceBps)
+                            : healthyPaceBps;
+                        maxBurst = recentLoss
+                            ? PacingBurstBytes
+                            : Math.Clamp(paceBytesPerSec * 0.003, PacingBurstBytes, MaxHealthyBurstBytes);
+                    }
+
                     long tokenNowTs = Stopwatch.GetTimestamp();
                     double elapsedSec = Math.Clamp(Stopwatch.GetElapsedTime(_lastTokenRefillTs, tokenNowTs).TotalSeconds, 0.0, 1.0);
                     _lastTokenRefillTs = tokenNowTs;
@@ -1398,7 +1637,10 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                     {
                         int curInflight;
                         lock (_videoLane.InFlightLock) curInflight = _videoLane.InFlightCount;
-                        if (!recentLoss &&
+                        bool allowHealthyProbe = adaptiveLossActive
+                            ? (_congestionController.State != WanCongestionState.Drain && _congestionController.LossEma < 0.02)
+                            : !recentLoss;
+                        if (allowHealthyProbe &&
                             pendingDebitBytes <= 0.0 &&
                             curInflight < 48 &&
                             Volatile.Read(ref _rtoContiguousRun) == 0 &&
@@ -1408,7 +1650,9 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                             _lastHealthyProbeTs = tokenNowTs;
                             healthyPaceBps = Math.Min(MaxAdaptiveHealthyPaceBytesPerSec, healthyPaceBps * 1.15);
                             Volatile.Write(ref _dynamicHealthyPaceBps, healthyPaceBps);
-                            paceBytesPerSec = healthyPaceBps;
+                            paceBytesPerSec = adaptiveLossActive
+                                ? _congestionController.GetTargetPaceBytesPerSec(healthyPaceBps)
+                                : healthyPaceBps;
                             maxBurst = Math.Clamp(paceBytesPerSec * 0.003, PacingBurstBytes, MaxHealthyBurstBytes);
                         }
 
@@ -1453,8 +1697,24 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                     try
                     {
                         long nowTs = Stopwatch.GetTimestamp();
-                        info.FirstSentTs = nowTs;
-                        info.SentAtTs = nowTs;
+                        if (!isParity)
+                        {
+                            lock (_videoLane.InFlightLock)
+                            {
+                                if (_disposed || !ReferenceEquals(_videoLane.GetBySeqLocked(info.Seq), info))
+                                    continue;
+                                info.FirstSentTs = nowTs;
+                                info.SentAtTs = nowTs;
+                                if (Interlocked.Exchange(ref info.CountedWireInflight, 1) == 0)
+                                    _videoLane.WireInFlightCount++;
+                            }
+                            _lastVideoSeqPaced = info.Seq;
+                        }
+                        else
+                        {
+                            info.FirstSentTs = nowTs;
+                            info.SentAtTs = nowTs;
+                        }
 
                         var (activeSock, activeRemoteEp, pathTag) = GetActiveTransportWithTag();
                         sendBuf[5] = pathTag;
@@ -1467,7 +1727,10 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                             Interlocked.Exchange(ref _lastSocketWriteUs, sockUs);
                             Interlocked.Add(ref _totalSocketWriteUs, sockUs);
                             Interlocked.Increment(ref _totalPacketsSent);
-                            Interlocked.Add(ref _totalPayloadBytesSent, info.PayloadLength);
+                            if (isParity)
+                                Interlocked.Increment(ref _fecParityPacketsSent);
+                            else
+                                Interlocked.Add(ref _totalPayloadBytesSent, info.PayloadLength);
                             Interlocked.Add(ref _totalWireBytesSent, packetLen + UdpIpOverheadBytes);
                             RecordSocketSendSuccess();
                         }
@@ -1482,7 +1745,10 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                                 Interlocked.Exchange(ref _lastSocketWriteUs, sockUs);
                                 Interlocked.Add(ref _totalSocketWriteUs, sockUs);
                                 Interlocked.Increment(ref _totalPacketsSent);
-                                Interlocked.Add(ref _totalPayloadBytesSent, info.PayloadLength);
+                                if (isParity)
+                                    Interlocked.Increment(ref _fecParityPacketsSent);
+                                else
+                                    Interlocked.Add(ref _totalPayloadBytesSent, info.PayloadLength);
                                 Interlocked.Add(ref _totalWireBytesSent, packetLen + UdpIpOverheadBytes);
                                 RecordSocketSendSuccess();
                             }
@@ -1509,7 +1775,7 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                 }
                 finally
                 {
-                    info.Unpin(); // 釋放來自 _videoPaceChannel 的 pin
+                    info.Unpin(); // 釋放來自 _videoPaceChannel 或 _fecParityQueue 的 pin
                 }
             }
         }
@@ -1522,6 +1788,11 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
         {
             while (reader.TryRead(out var leftover))
                 leftover.Unpin();
+            while (_fecParityQueue.TryDequeue(out var leftoverParity))
+            {
+                Interlocked.Decrement(ref _fecParityQueueCount);
+                leftoverParity.Unpin();
+            }
         }
     }
 
@@ -1899,14 +2170,93 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                         case TypeData:
                         {
                             ProcessPeerAck(_videoLane, ack, 0UL, isExplicitAck: false);
-                            await ProcessIncomingLaneDataAsync(_videoLane, seq, span.Slice(HeaderSize, payloadLen)).ConfigureAwait(false);
+                            var payloadSlice = span.Slice(HeaderSize, payloadLen);
+                            List<FecRecoveredPacket>? lateFecRecovered = null;
+                            if (SupportsUdpFec)
+                            {
+                                lateFecRecovered = new List<FecRecoveredPacket>(WanFecEngine.MaxGroupM);
+                                _fecDecoder.OnDataPacketReceived(seq, payloadSlice, lateFecRecovered);
+                            }
+                            await ProcessIncomingLaneDataAsync(_videoLane, seq, payloadSlice, isFecRecovery: false).ConfigureAwait(false);
+                            if (lateFecRecovered != null && lateFecRecovered.Count > 0)
+                            {
+                                for (int rIdx = 0; rIdx < lateFecRecovered.Count; rIdx++)
+                                {
+                                    var rec = lateFecRecovered[rIdx];
+                                    try
+                                    {
+                                        Interlocked.Increment(ref _fecPacketsRecovered);
+                                        await ProcessIncomingLaneDataAsync(_videoLane, rec.Seq, rec.Span, isFecRecovery: true).ConfigureAwait(false);
+                                    }
+                                    finally
+                                    {
+                                        rec.Dispose();
+                                    }
+                                }
+                            }
                             break;
                         }
 
                         case TypeControlData:
                         {
                             ProcessPeerAck(_ctrlLane, ack, 0UL, isExplicitAck: false);
-                            await ProcessIncomingLaneDataAsync(_ctrlLane, seq, span.Slice(HeaderSize, payloadLen)).ConfigureAwait(false);
+                            await ProcessIncomingLaneDataAsync(_ctrlLane, seq, span.Slice(HeaderSize, payloadLen), isFecRecovery: false).ConfigureAwait(false);
+                            break;
+                        }
+
+                        case TypeFecParity:
+                        {
+                            if (!SupportsUdpFec)
+                                break;
+
+                            Interlocked.Increment(ref _fecParityPacketsReceived);
+                            var recoveredList = new List<FecRecoveredPacket>(WanFecEngine.MaxGroupM);
+                            bool parsedOk = _fecDecoder.OnParityPacketReceived(
+                                span.Slice(HeaderSize, payloadLen),
+                                recoveredList,
+                                out bool unrecoverableBlock,
+                                out uint unrecBaseSeq,
+                                out int unrecGroupK);
+
+                            if (parsedOk && recoveredList.Count > 0)
+                            {
+                                for (int rIdx = 0; rIdx < recoveredList.Count; rIdx++)
+                                {
+                                    var rec = recoveredList[rIdx];
+                                    try
+                                    {
+                                        Interlocked.Increment(ref _fecPacketsRecovered);
+                                        await ProcessIncomingLaneDataAsync(_videoLane, rec.Seq, rec.Span, isFecRecovery: true).ConfigureAwait(false);
+                                    }
+                                    finally
+                                    {
+                                        rec.Dispose();
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                for (int rIdx = 0; rIdx < recoveredList.Count; rIdx++)
+                                    recoveredList[rIdx].Dispose();
+                            }
+
+                            if (unrecoverableBlock && SupportsFastNackAndFrameBoundary)
+                            {
+                                await EmitImmediateFastNackForRangeAsync(unrecBaseSeq, unrecGroupK).ConfigureAwait(false);
+                            }
+                            break;
+                        }
+
+                        case TypeFastNack:
+                        {
+                            if (!SupportsFastNackAndFrameBoundary || payloadLen < 12)
+                                break;
+
+                            Interlocked.Increment(ref _fastNacksReceived);
+                            ProcessPeerAck(_videoLane, ack, 0UL, isExplicitAck: false);
+                            uint missingBaseSeq = BinaryPrimitives.ReadUInt32BigEndian(span.Slice(HeaderSize, 4));
+                            ulong missingMask = BinaryPrimitives.ReadUInt64BigEndian(span.Slice(HeaderSize + 4, 8));
+                            ProcessIncomingFastNack(missingBaseSeq, missingMask);
                             break;
                         }
 
@@ -2056,6 +2406,14 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                         Volatile.Write(ref _peakHealthyDeliveryBps, nextPeak);
                     }
 
+                    int curInflightSnap;
+                    lock (_videoLane.InFlightLock) curInflightSnap = _videoLane.InFlightCount;
+                    _congestionController.OnDeliverySample(
+                        _burstWireBytes,
+                        spanMs / 1000.0,
+                        isAppLimited: curInflightSnap < 16 && _videoPaceChannel.Reader.Count == 0,
+                        nowTs);
+
                     // 啟動下一個 8ms+ 量測視窗，兼顧抗 OS 瞬間微突發雜訊與高速爬升靈敏度
                     _burstFirstAckTs = nowTs;
                     _burstWireBytes = 0;
@@ -2085,6 +2443,7 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
 
             int removedCount = 0;
             bool anyRetriedAckedInBatch = false;
+            bool anySackedInBatch = false;
             bool hasLatestCleanSample = false;
             uint latestCleanSeq = 0;
             long latestCleanFirstSentTs = 0;
@@ -2102,6 +2461,8 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                     {
                         lane.Slots[idx] = null;
                         lane.InFlightCount--;
+                        if (Interlocked.Exchange(ref info.CountedWireInflight, 0) == 1)
+                            lane.WireInFlightCount--;
                         removedCount++;
 
                         Interlocked.Increment(ref _uniquePacketsAcked);
@@ -2113,7 +2474,11 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                         {
                             anyRetriedAckedInBatch = true;
                         }
-                        else if (!info.IsSacked)
+                        else if (info.IsSacked)
+                        {
+                            anySackedInBatch = true;
+                        }
+                        else if (!anyRetriedAckedInBatch && !anySackedInBatch && removedCount <= 32)
                         {
                             RecordBandwidthSample(wireLen, nowTs);
                             if (info.FirstSentTs > 0 && (!hasLatestCleanSample || IsSeqBefore(latestCleanSeq, s)))
@@ -2137,12 +2502,23 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                 if (lane.HeadSeq != lane.TailSeq)
                 {
                     minRemainingInfo = lane.Slots[(int)(lane.HeadSeq & (uint)lane.Mask)];
+                    if (minRemainingInfo != null && !lane.IsControlLane && SupportsFastNackAndFrameBoundary &&
+                        (anyRetriedAckedInBatch || anySackedInBatch) &&
+                        !minRemainingInfo.IsSacked && minRemainingInfo.FastRetransmitCount == 0 && minRemainingInfo.FirstSentTs > 0)
+                    {
+                        double curRtoMs = Volatile.Read(ref _rtoMs);
+                        if (Stopwatch.GetElapsedTime(minRemainingInfo.SentAtTs, nowTs).TotalMilliseconds >= curRtoMs * 0.60)
+                        {
+                            double halfSrttMs = Math.Max(20.0, Volatile.Read(ref _srttMs) * 0.5);
+                            minRemainingInfo.SentAtTs = nowTs - (long)(halfSrttMs * (Stopwatch.Frequency / 1000.0));
+                        }
+                    }
                 }
 
-                // 同時標記 SACK 區段
                 if (sackMask != 0UL)
                 {
-                    MarkSackBitsLocked(lane, ack, sackMask, nowTs, out latestSackCleanFirstSentTs);
+                    bool allowSackRttBw = !(anyRetriedAckedInBatch || anySackedInBatch || removedCount > 32);
+                    MarkSackBitsLocked(lane, ack, sackMask, nowTs, allowSackRttBw, out latestSackCleanFirstSentTs);
                     CollectSackHolesLocked(lane, ack, sackMask, nowTs, dupCount: 0, ref fastRetxTargets);
                 }
             }
@@ -2155,9 +2531,13 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
             if (!anyRetriedAckedInBatch && removedCount > 0)
             {
                 Interlocked.Add(ref _cleanPacketsAckedSinceLoss, removedCount);
+                if (!lane.IsControlLane)
+                    _congestionController.OnPacketsCleanAcked(removedCount);
             }
 
-            long rttSampleFirstSentTs = Math.Max(latestCleanFirstSentTs, latestSackCleanFirstSentTs);
+            long rttSampleFirstSentTs = (anyRetriedAckedInBatch || anySackedInBatch || removedCount > 32)
+                ? latestSackCleanFirstSentTs
+                : Math.Max(latestCleanFirstSentTs, latestSackCleanFirstSentTs);
             if (rttSampleFirstSentTs > 0)
             {
                 UpdateRttFromFirstSentTs(rttSampleFirstSentTs, nowTs);
@@ -2189,7 +2569,7 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
             {
                 if (sackMask != 0UL)
                 {
-                    MarkSackBitsLocked(lane, ack, sackMask, nowTs, out latestSackCleanFirstSentTs);
+                    MarkSackBitsLocked(lane, ack, sackMask, nowTs, allowRttBwSample: true, out latestSackCleanFirstSentTs);
                     CollectSackHolesLocked(lane, ack, sackMask, nowTs, dup, ref fastRetxTargets);
                 }
                 else
@@ -2239,6 +2619,8 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                             Interlocked.Increment(ref _totalRetransmissions);
                             Interlocked.Increment(ref _totalFastRetransmits);
                             RecordLossObserved();
+                            if (!lane.IsControlLane)
+                                _congestionController.OnPacketLost(lostPkt.Seq, nowTs);
                             Interlocked.Add(ref _totalWireBytesSent, lostPkt.Length + UdpIpOverheadBytes);
                             if (!lane.IsControlLane)
                                 Interlocked.Add(ref _retransmitDebitBytes, lostPkt.Length);
@@ -2282,9 +2664,10 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
         Volatile.Write(ref _rttVarMs, rttVar);
         Volatile.Write(ref _srttMs, srtt);
         Volatile.Write(ref _rtoMs, rto);
+        _congestionController.OnRttSampleUs(srtt * 1000.0, nowTs);
     }
 
-    private void MarkSackBitsLocked(LaneState lane, uint ack, ulong sackMask, long nowTs, out long latestSackCleanFirstSentTs)
+    private void MarkSackBitsLocked(LaneState lane, uint ack, ulong sackMask, long nowTs, bool allowRttBwSample, out long latestSackCleanFirstSentTs)
     {
         latestSackCleanFirstSentTs = 0;
         for (int i = 0; i < 64; i++)
@@ -2294,7 +2677,7 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
             var info = lane.GetBySeqLocked(s);
             if (info != null && info.TryMarkSacked())
             {
-                if (info.Retries == 0)
+                if (allowRttBwSample && info.Retries == 0)
                 {
                     RecordBandwidthSample(info.Length + UdpIpOverheadBytes, nowTs);
                     if (info.FirstSentTs > 0)
@@ -2316,7 +2699,10 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
 
         int highestBit = 63 - System.Numerics.BitOperations.LeadingZeroCount(sackMask);
         uint highestSacked = unchecked(ack + 1u + (uint)highestBit);
-        double cooldownMs = Math.Max(12.0, Volatile.Read(ref _srttMs) * 1.25);
+        double srttNow = Volatile.Read(ref _srttMs);
+        double cooldownMs = Math.Max(12.0, srttNow * 1.25);
+        int activeFecM = (!lane.IsControlLane && SupportsUdpFec) ? _congestionController.GetRecommendedFecParams().GroupM : 0;
+        double fecSackHoldMs = activeFecM > 0 ? Math.Clamp(srttNow * 0.35, 6.0, 20.0) : 0.0;
 
         // 計算每個未 SACK 缺口前方已抵達的 SACK 封包總數（倒序累計以 O(W) 掃描取代 O(W^2)）
         int sackedAhead = 0;
@@ -2336,6 +2722,13 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
             int events = info.IncrementDupOrSackEvent();
             bool hasEnoughEvidence = sackedAhead >= 3 || (s == ack && dupCount >= 3);
             if (!hasEnoughEvidence) continue;
+
+            // If FEC is actively protecting this stream, give parity a brief grace window to arrive before firing 1st SACK FastRetx
+            if (activeFecM > 0 && info.FastRetransmitCount == 0 &&
+                Stopwatch.GetElapsedTime(info.FirstSentTs, nowTs).TotalMilliseconds < srttNow + fecSackHoldMs)
+            {
+                continue;
+            }
 
             bool shouldFast = info.FastRetransmitCount == 0;
             if (!shouldFast && info.FastRetransmitCount < MaxSackFastRetransmitsPerPacket)
@@ -2361,11 +2754,14 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
         }
     }
 
-    private Task ProcessIncomingLaneDataAsync(LaneState lane, uint seq, ReadOnlySpan<byte> payloadSpan)
+    private Task ProcessIncomingLaneDataAsync(LaneState lane, uint seq, ReadOnlySpan<byte> payloadSpan, bool isFecRecovery = false)
     {
         bool shouldSendAck = false;
         uint ackToSend = 0;
         ulong sackMaskToSend = 0;
+        uint fastNackBase = 0;
+        ulong fastNackMask = 0;
+        bool wakeRtoForHoldoff = false;
 
         lock (lane.RecvLock)
         {
@@ -2385,6 +2781,31 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                     drainedOutOfOrder = true;
                 }
 
+                if (!lane.IsControlLane && SupportsFastNackAndFrameBoundary)
+                {
+                    CleanupNackStateBeforeLocked(lane.NextExpectedRecvSeq);
+                    if (drainedOutOfOrder && lane.OutOfOrderBuffer.Count > 0)
+                    {
+                        uint highestInWindow = lane.NextExpectedRecvSeq;
+                        for (uint d = 1; d < 64; d++)
+                        {
+                            uint cand = unchecked(lane.NextExpectedRecvSeq + d);
+                            if (lane.OutOfOrderBuffer.ContainsKey(cand))
+                                highestInWindow = cand;
+                        }
+                        if (IsSeqBefore(lane.NextExpectedRecvSeq, highestInWindow))
+                        {
+                            CollectGapForFastNackLocked(
+                                lane,
+                                lane.NextExpectedRecvSeq,
+                                highestInWindow,
+                                out fastNackBase,
+                                out fastNackMask,
+                                out wakeRtoForHoldoff);
+                        }
+                    }
+                }
+
                 lane.PendingDataAckCount++;
                 if (lane.IsControlLane || drainedOutOfOrder || lane.PendingDataAckCount >= 2 || IsSocketReceiveEmpty())
                 {
@@ -2396,13 +2817,31 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
             }
             else if (IsSeqBefore(nextExpected, seq))
             {
+                bool newlyBuffered = false;
                 if (lane.OutOfOrderBuffer.Count < 4096 && !lane.OutOfOrderBuffer.ContainsKey(seq))
                 {
                     byte[] copyBuf = payloadSpan.Length == 0 ? Array.Empty<byte>() : ArrayPool<byte>.Shared.Rent(payloadSpan.Length);
                     if (payloadSpan.Length > 0)
                         payloadSpan.CopyTo(copyBuf);
                     lane.OutOfOrderBuffer[seq] = new RecvChunk(copyBuf, payloadSpan.Length);
+                    newlyBuffered = true;
                 }
+
+                if (!lane.IsControlLane && SupportsFastNackAndFrameBoundary)
+                {
+                    RemovePendingNackForSeq(seq);
+                    if (newlyBuffered && !isFecRecovery)
+                    {
+                        CollectGapForFastNackLocked(
+                            lane,
+                            nextExpected,
+                            seq,
+                            out fastNackBase,
+                            out fastNackMask,
+                            out wakeRtoForHoldoff);
+                    }
+                }
+
                 lane.PendingDataAckCount = 0;
                 ackToSend = nextExpected;
                 sackMaskToSend = _sackEnabled ? lane.ComputeSackMaskLocked(ackToSend) : 0UL;
@@ -2417,9 +2856,360 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
             }
         }
 
-        return shouldSendAck
-            ? SendAckPacketAsync(lane.AckType, ackToSend, sackMaskToSend)
-            : Task.CompletedTask;
+        if (wakeRtoForHoldoff)
+            _rtoTimer.Wake();
+
+        if (!shouldSendAck && fastNackMask == 0UL)
+            return Task.CompletedTask;
+
+        if (shouldSendAck && fastNackMask == 0UL)
+            return SendAckPacketAsync(lane.AckType, ackToSend, sackMaskToSend);
+
+        return SendAckAndFastNackAsync(lane.AckType, ackToSend, sackMaskToSend, shouldSendAck, fastNackBase, fastNackMask);
+    }
+
+    private async Task SendAckAndFastNackAsync(
+        byte ackType,
+        uint ackToSend,
+        ulong sackMaskToSend,
+        bool sendAck,
+        uint fastNackBase,
+        ulong fastNackMask)
+    {
+        if (sendAck)
+            await SendAckPacketAsync(ackType, ackToSend, sackMaskToSend).ConfigureAwait(false);
+        if (fastNackMask != 0UL)
+            await SendFastNackPacketAsync(fastNackBase, fastNackMask).ConfigureAwait(false);
+    }
+
+    private void RemovePendingNackForSeq(uint seq)
+    {
+        lock (_nackLock)
+        {
+            _pendingNackHoldoffs.Remove(seq);
+        }
+    }
+
+    private void CleanupNackStateBeforeLocked(uint nextExpected)
+    {
+        lock (_nackLock)
+        {
+            if (_pendingNackHoldoffs.Count > 0)
+            {
+                List<uint>? stale = null;
+                foreach (var k in _pendingNackHoldoffs.Keys)
+                {
+                    if (IsSeqBefore(k, nextExpected))
+                    {
+                        stale ??= new List<uint>();
+                        stale.Add(k);
+                    }
+                }
+                if (stale != null)
+                {
+                    foreach (var k in stale) _pendingNackHoldoffs.Remove(k);
+                }
+            }
+
+            if (_fastNackSentTs.Count > 0)
+            {
+                List<uint>? staleSent = null;
+                foreach (var k in _fastNackSentTs.Keys)
+                {
+                    if (IsSeqBefore(k, nextExpected))
+                    {
+                        staleSent ??= new List<uint>();
+                        staleSent.Add(k);
+                    }
+                }
+                if (staleSent != null)
+                {
+                    foreach (var k in staleSent) _fastNackSentTs.Remove(k);
+                }
+            }
+        }
+    }
+
+    private void CollectGapForFastNackLocked(
+        LaneState lane,
+        uint nextExpected,
+        uint arrivedSeq,
+        out uint baseSeq,
+        out ulong mask,
+        out bool wakeRtoForHoldoff)
+    {
+        uint dist = unchecked(arrivedSeq - nextExpected);
+        if (dist > 64u)
+        {
+            baseSeq = unchecked(arrivedSeq - 32u);
+            dist = 32u;
+        }
+        else
+        {
+            baseSeq = nextExpected;
+        }
+
+        mask = 0UL;
+        wakeRtoForHoldoff = false;
+
+        int span = (int)dist;
+        if (span <= 0) return;
+
+        long nowTs = Stopwatch.GetTimestamp();
+        double antiSpamMs = Math.Max(Volatile.Read(ref _srttMs) * 0.5, 8.0);
+        bool useFecHoldoff = SupportsUdpFec;
+        double srttMs = Volatile.Read(ref _srttMs);
+
+        lock (_nackLock)
+        {
+            for (int i = 0; i < span; i++)
+            {
+                uint missingSeq = unchecked(baseSeq + (uint)i);
+                if (lane.OutOfOrderBuffer.ContainsKey(missingSeq))
+                    continue;
+
+                if (_fastNackSentTs.TryGetValue(missingSeq, out long lastSentTs) &&
+                    Stopwatch.GetElapsedTime(lastSentTs, nowTs).TotalMilliseconds < antiSpamMs)
+                {
+                    continue;
+                }
+
+                if (useFecHoldoff && _fecDecoder.ShouldHoldOffNack(missingSeq, srttMs, out long holdDeadlineTs))
+                {
+                    if (_pendingNackHoldoffs.Count < 128 && !_pendingNackHoldoffs.ContainsKey(missingSeq))
+                    {
+                        _pendingNackHoldoffs[missingSeq] = holdDeadlineTs;
+                        wakeRtoForHoldoff = true;
+                    }
+                    continue;
+                }
+
+                mask |= 1UL << i;
+                if (_fastNackSentTs.Count < 256)
+                    _fastNackSentTs[missingSeq] = nowTs;
+            }
+        }
+    }
+
+    private async Task EmitImmediateFastNackForRangeAsync(uint baseSeq, int count)
+    {
+        if (count <= 0 || !SupportsFastNackAndFrameBoundary) return;
+        int clamped = Math.Min(count, 64);
+        ulong mask = 0UL;
+        long nowTs = Stopwatch.GetTimestamp();
+        double antiSpamMs = Math.Max(Volatile.Read(ref _srttMs) * 0.5, 8.0);
+
+        lock (_videoLane.RecvLock)
+        {
+            uint nextExp = _videoLane.NextExpectedRecvSeq;
+            lock (_nackLock)
+            {
+                for (int i = 0; i < clamped; i++)
+                {
+                    uint s = unchecked(baseSeq + (uint)i);
+                    _pendingNackHoldoffs.Remove(s);
+                    if (IsSeqBefore(s, nextExp) || _videoLane.OutOfOrderBuffer.ContainsKey(s))
+                        continue;
+                    if (_fastNackSentTs.TryGetValue(s, out long prevTs) &&
+                        Stopwatch.GetElapsedTime(prevTs, nowTs).TotalMilliseconds < antiSpamMs)
+                        continue;
+
+                    mask |= 1UL << i;
+                    if (_fastNackSentTs.Count < 256)
+                        _fastNackSentTs[s] = nowTs;
+                }
+            }
+        }
+
+        if (mask != 0UL)
+        {
+            await SendFastNackPacketAsync(baseSeq, mask).ConfigureAwait(false);
+        }
+    }
+
+    private async Task FlushExpiredFastNacksAsync(long nowTs)
+    {
+        if (!SupportsFastNackAndFrameBoundary) return;
+
+        uint baseSeq = 0;
+        ulong mask = 0UL;
+        double antiSpamMs = Math.Max(Volatile.Read(ref _srttMs) * 0.5, 8.0);
+
+        lock (_videoLane.RecvLock)
+        {
+            uint nextExp = _videoLane.NextExpectedRecvSeq;
+            lock (_nackLock)
+            {
+                if (_pendingNackHoldoffs.Count == 0) return;
+
+                List<uint>? toRemove = null;
+                List<uint>? readySeqs = null;
+
+                foreach (var kv in _pendingNackHoldoffs)
+                {
+                    uint s = kv.Key;
+                    if (IsSeqBefore(s, nextExp) || _videoLane.OutOfOrderBuffer.ContainsKey(s))
+                    {
+                        toRemove ??= new List<uint>();
+                        toRemove.Add(s);
+                        continue;
+                    }
+
+                    if (nowTs >= kv.Value)
+                    {
+                        toRemove ??= new List<uint>();
+                        toRemove.Add(s);
+                        if (!_fastNackSentTs.TryGetValue(s, out long prevTs) ||
+                            Stopwatch.GetElapsedTime(prevTs, nowTs).TotalMilliseconds >= antiSpamMs)
+                        {
+                            readySeqs ??= new List<uint>();
+                            readySeqs.Add(s);
+                        }
+                    }
+                }
+
+                if (toRemove != null)
+                {
+                    foreach (var s in toRemove) _pendingNackHoldoffs.Remove(s);
+                }
+
+                if (readySeqs != null && readySeqs.Count > 0)
+                {
+                    readySeqs.Sort((a, b) => unchecked((int)(a - b)));
+                    baseSeq = readySeqs[0];
+                    for (int i = 0; i < readySeqs.Count; i++)
+                    {
+                        uint diff = unchecked(readySeqs[i] - baseSeq);
+                        if (diff >= 64) break;
+                        mask |= 1UL << (int)diff;
+                        if (_fastNackSentTs.Count < 256)
+                            _fastNackSentTs[readySeqs[i]] = nowTs;
+                    }
+                }
+            }
+        }
+
+        if (mask != 0UL)
+        {
+            await SendFastNackPacketAsync(baseSeq, mask).ConfigureAwait(false);
+        }
+    }
+
+    private async Task SendFastNackPacketAsync(uint missingBaseSeq, ulong missingMask, CancellationToken ct = default)
+    {
+        if (!SupportsFastNackAndFrameBoundary || missingMask == 0UL) return;
+
+        var (activeSock, activeRemoteEp, pathTag) = GetActiveTransportWithTag();
+        uint ack = Volatile.Read(ref _videoLane.NextExpectedRecvSeq);
+        const int totalLen = HeaderSize + 12;
+        byte[] packet = ArrayPool<byte>.Shared.Rent(totalLen);
+        WriteHeader(packet.AsSpan(0, HeaderSize), TypeFastNack, pathTag, 0, ack, 12);
+        BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(HeaderSize, 4), missingBaseSeq);
+        BinaryPrimitives.WriteUInt64BigEndian(packet.AsSpan(HeaderSize + 4, 8), missingMask);
+
+        try
+        {
+            using var linkedCts = ct.CanBeCanceled && !ct.Equals(_cts.Token)
+                ? CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, ct)
+                : null;
+            var sendCt = linkedCts?.Token ?? _cts.Token;
+            await activeSock.SendToAsync(packet.AsMemory(0, totalLen), SocketFlags.None, activeRemoteEp, sendCt).ConfigureAwait(false);
+            Interlocked.Increment(ref _fastNacksSent);
+            RecordSocketSendSuccess();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            RecordSocketSendError(ex);
+        }
+        catch { }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(packet);
+        }
+    }
+
+    private void ProcessIncomingFastNack(uint missingBaseSeq, ulong missingMask)
+    {
+        if (missingMask == 0UL) return;
+
+        long nowTs = Stopwatch.GetTimestamp();
+        double guardMs = Math.Max(Volatile.Read(ref _srttMs) * 0.5, 8.0);
+        List<SentPacketInfo>? fastRetxTargets = null;
+
+        lock (_videoLane.InFlightLock)
+        {
+            ulong remaining = missingMask;
+            while (remaining != 0UL)
+            {
+                int bit = System.Numerics.BitOperations.TrailingZeroCount(remaining);
+                remaining &= remaining - 1;
+
+                uint targetSeq = unchecked(missingBaseSeq + (uint)bit);
+                var info = _videoLane.GetBySeqLocked(targetSeq);
+                if (info == null || info.IsSacked || info.FirstSentTs == 0)
+                    continue;
+
+                if (info.FastRetransmitCount >= 8)
+                    continue;
+
+                long refTs = info.LastFastRetransmitTs > 0 ? info.LastFastRetransmitTs : info.SentAtTs;
+                if (refTs > 0 && Stopwatch.GetElapsedTime(refTs, nowTs).TotalMilliseconds < guardMs)
+                    continue;
+
+                if (info.TryPin(out _))
+                {
+                    info.SentAtTs = nowTs;
+                    info.RecordFastRetransmit(nowTs);
+                    fastRetxTargets ??= new List<SentPacketInfo>(4);
+                    fastRetxTargets.Add(info);
+                }
+            }
+        }
+
+        if (fastRetxTargets != null)
+        {
+            var (fastSock, fastRemoteEp, fastTag) = GetActiveTransportWithTag();
+            foreach (var lostPkt in fastRetxTargets)
+            {
+                try
+                {
+                    if (lostPkt.TryPin(out var pktBuf))
+                    {
+                        try
+                        {
+                            lostPkt.IncrementRetries();
+                            if (Interlocked.Exchange(ref lostPkt.CountedLost, 1) == 0)
+                                Interlocked.Increment(ref _uniquePacketsLost);
+                            Interlocked.Increment(ref _totalPacketLossCount);
+                            Interlocked.Increment(ref _totalRetransmissions);
+                            Interlocked.Increment(ref _totalFastRetransmits);
+                            RecordLossObserved();
+                            _congestionController.OnPacketLost(lostPkt.Seq, nowTs);
+                            Interlocked.Add(ref _totalWireBytesSent, lostPkt.Length + UdpIpOverheadBytes);
+                            Interlocked.Add(ref _retransmitDebitBytes, lostPkt.Length);
+                            pktBuf[5] = fastTag;
+                            fastSock.SendTo(pktBuf, 0, lostPkt.Length, SocketFlags.None, fastRemoteEp);
+                            RecordSocketSendSuccess();
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            RecordSocketSendError(ex);
+                        }
+                        finally
+                        {
+                            lostPkt.Unpin();
+                        }
+                    }
+                }
+                finally
+                {
+                    lostPkt.Unpin();
+                }
+            }
+
+            UpdateDynamicVideoWindow();
+            _rtoTimer.Wake();
+        }
     }
 
     private static void EnqueueRecvChunk(LaneState lane, ReadOnlySpan<byte> payloadSpan)
@@ -2851,8 +3641,26 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
 
         RetagInFlightLane(_videoLane, newTag, nowTs);
         RetagInFlightLane(_ctrlLane, newTag, nowTs);
+        ResetFecAndTransportStateOnPathSwitch();
 
         return true;
+    }
+
+    private void ResetFecAndTransportStateOnPathSwitch()
+    {
+        _fecDecoder.Reset();
+        _fecEncoder.Reset();
+        _congestionController.ResetOnPathSwitch();
+        lock (_nackLock)
+        {
+            _pendingNackHoldoffs.Clear();
+            _fastNackSentTs.Clear();
+        }
+        while (_fecParityQueue.TryDequeue(out var staleParity))
+        {
+            Interlocked.Decrement(ref _fecParityQueueCount);
+            staleParity.Unpin();
+        }
     }
 
     internal async Task<uint> SwitchPathAsync(
@@ -2976,6 +3784,7 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
 
                             RetagInFlightLane(_videoLane, newTag, nowTs);
                             RetagInFlightLane(_ctrlLane, newTag, nowTs);
+                            ResetFecAndTransportStateOnPathSwitch();
                         }
 
                         oldEpochCts = _recvEpochCts;
@@ -3099,7 +3908,11 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
         {
             try
             {
-                if (!_rtoTimer.WaitMicroseconds(8_000.0, token))
+                long checkTs = Stopwatch.GetTimestamp();
+                int baseRtoNow = Volatile.Read(ref _rtoMs);
+                double nextWaitUs = ComputeNextDeadlineUs(checkTs, baseRtoNow);
+
+                if (!_rtoTimer.WaitMicroseconds(nextWaitUs, token))
                     break;
 
                 bool recvPaused;
@@ -3109,6 +3922,9 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                 long nowTs = Stopwatch.GetTimestamp();
                 int baseRto = Volatile.Read(ref _rtoMs);
 
+                if (SupportsFastNackAndFrameBoundary)
+                    FlushExpiredFastNacksSync(nowTs);
+
                 if (ProcessLaneRto(_ctrlLane, nowTs, baseRto, maxBurst: 8))
                     return;
 
@@ -3117,6 +3933,143 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
             }
             catch (OperationCanceledException) { break; }
             catch { }
+        }
+    }
+
+    private double ComputeNextDeadlineUs(long nowTs, int baseRtoMs)
+    {
+        double minDeadlineUs = double.MaxValue;
+
+        minDeadlineUs = Math.Min(minDeadlineUs, ComputeLaneMinDeadlineUs(_ctrlLane, nowTs, baseRtoMs));
+        minDeadlineUs = Math.Min(minDeadlineUs, ComputeLaneMinDeadlineUs(_videoLane, nowTs, baseRtoMs));
+
+        if (SupportsFastNackAndFrameBoundary)
+        {
+            lock (_nackLock)
+            {
+                foreach (var kv in _pendingNackHoldoffs)
+                {
+                    double remUs = kv.Value <= nowTs
+                        ? 500.0
+                        : Stopwatch.GetElapsedTime(nowTs, kv.Value).TotalMicroseconds;
+                    if (remUs < minDeadlineUs)
+                        minDeadlineUs = remUs;
+                }
+            }
+        }
+
+        if (minDeadlineUs == double.MaxValue)
+            return 25_000.0;
+
+        return Math.Clamp(minDeadlineUs, 500.0, 20_000.0);
+    }
+
+    private static double ComputeLaneMinDeadlineUs(LaneState lane, long nowTs, int baseRtoMs)
+    {
+        double minUs = double.MaxValue;
+        lock (lane.InFlightLock)
+        {
+            if (lane.InFlightCount == 0) return minUs;
+            for (uint s = lane.HeadSeq; IsSeqBefore(s, lane.TailSeq); s = unchecked(s + 1))
+            {
+                var info = lane.Slots[(int)(s & (uint)lane.Mask)];
+                if (info == null || info.Seq != s || info.IsSacked || info.FirstSentTs == 0)
+                    continue;
+                int rtoAttempts = Math.Max(0, info.Retries - info.FastRetransmitCount);
+                int pktRtoMs = Math.Min(2000, baseRtoMs * (1 << Math.Min(4, rtoAttempts)));
+                double elapsedUs = Stopwatch.GetElapsedTime(info.SentAtTs, nowTs).TotalMicroseconds;
+                double remUs = (pktRtoMs * 1000.0) - elapsedUs;
+                if (remUs < minUs)
+                    minUs = remUs;
+                break;
+            }
+        }
+        return minUs;
+    }
+
+    private void FlushExpiredFastNacksSync(long nowTs)
+    {
+        uint baseSeq = 0;
+        ulong mask = 0UL;
+        double antiSpamMs = Math.Max(Volatile.Read(ref _srttMs) * 0.5, 8.0);
+
+        lock (_videoLane.RecvLock)
+        {
+            uint nextExp = _videoLane.NextExpectedRecvSeq;
+            lock (_nackLock)
+            {
+                if (_pendingNackHoldoffs.Count == 0) return;
+
+                List<uint>? toRemove = null;
+                List<uint>? readySeqs = null;
+
+                foreach (var kv in _pendingNackHoldoffs)
+                {
+                    uint s = kv.Key;
+                    if (IsSeqBefore(s, nextExp) || _videoLane.OutOfOrderBuffer.ContainsKey(s))
+                    {
+                        toRemove ??= new List<uint>();
+                        toRemove.Add(s);
+                        continue;
+                    }
+
+                    if (nowTs >= kv.Value)
+                    {
+                        toRemove ??= new List<uint>();
+                        toRemove.Add(s);
+                        if (!_fastNackSentTs.TryGetValue(s, out long prevTs) ||
+                            Stopwatch.GetElapsedTime(prevTs, nowTs).TotalMilliseconds >= antiSpamMs)
+                        {
+                            readySeqs ??= new List<uint>();
+                            readySeqs.Add(s);
+                        }
+                    }
+                }
+
+                if (toRemove != null)
+                {
+                    foreach (var s in toRemove) _pendingNackHoldoffs.Remove(s);
+                }
+
+                if (readySeqs != null && readySeqs.Count > 0)
+                {
+                    readySeqs.Sort((a, b) => unchecked((int)(a - b)));
+                    baseSeq = readySeqs[0];
+                    for (int i = 0; i < readySeqs.Count; i++)
+                    {
+                        uint diff = unchecked(readySeqs[i] - baseSeq);
+                        if (diff >= 64) break;
+                        mask |= 1UL << (int)diff;
+                        if (_fastNackSentTs.Count < 256)
+                            _fastNackSentTs[readySeqs[i]] = nowTs;
+                    }
+                }
+            }
+        }
+
+        if (mask != 0UL)
+        {
+            var (activeSock, activeRemoteEp, pathTag) = GetActiveTransportWithTag();
+            uint ack = Volatile.Read(ref _videoLane.NextExpectedRecvSeq);
+            const int totalLen = HeaderSize + 12;
+            byte[] packet = ArrayPool<byte>.Shared.Rent(totalLen);
+            WriteHeader(packet.AsSpan(0, HeaderSize), TypeFastNack, pathTag, 0, ack, 12);
+            BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(HeaderSize, 4), baseSeq);
+            BinaryPrimitives.WriteUInt64BigEndian(packet.AsSpan(HeaderSize + 4, 8), mask);
+            try
+            {
+                activeSock.SendTo(packet, 0, totalLen, SocketFlags.None, activeRemoteEp);
+                Interlocked.Increment(ref _fastNacksSent);
+                RecordSocketSendSuccess();
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                RecordSocketSendError(ex);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(packet);
+            }
         }
     }
 
@@ -3150,7 +4103,10 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                 }
             }
 
-            double fastCooldownMs = Math.Max(12.0, Volatile.Read(ref _srttMs) * 1.25);
+            double srttForCooldown = Volatile.Read(ref _srttMs);
+            double fastCooldownMs = (!lane.IsControlLane && SupportsFastNackAndFrameBoundary)
+                ? Math.Clamp(srttForCooldown * 0.70, 12.0, 65.0)
+                : Math.Max(12.0, srttForCooldown * 1.25);
             int sackedSeenBefore = 0;
 
             for (uint s = lane.HeadSeq; IsSeqBefore(s, lane.TailSeq); s = unchecked(s + 1))
@@ -3173,13 +4129,18 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                     break;
 
                 // 視窗飽和或無新 ACK 抵達時，由 RetransmitLoop 直接對已達冷卻且具備 >=3 SACK/DupAck 證據的缺口觸發快速重傳
-                if (!lane.IsControlLane && _sackEnabled && insideSackGap && info.FastRetransmitCount < MaxSackFastRetransmitsPerPacket)
+                if (!lane.IsControlLane && _sackEnabled && (insideSackGap || isFirstUnacked) && info.FastRetransmitCount < MaxSackFastRetransmitsPerPacket)
                 {
                     int sackedAhead = totalSackedInWindow - sackedSeenBefore;
-                    if (sackedAhead >= 3 || (isFirstUnacked && dupAcks >= 3))
+                    bool atSackHorizonEdge = SupportsFastNackAndFrameBoundary && info.FastRetransmitCount == 0 && sackedAhead >= 1 && unchecked(info.Seq - lane.HeadSeq) >= 56u;
+                    bool alreadyRetriedInGap = SupportsFastNackAndFrameBoundary && info.FastRetransmitCount >= 1 && (sackedAhead >= 1 || isFirstUnacked);
+                    if ((insideSackGap && (sackedAhead >= 3 || atSackHorizonEdge || alreadyRetriedInGap)) || (isFirstUnacked && (dupAcks >= 3 || alreadyRetriedInGap)))
                     {
+                        double effCooldownMs = (isFirstUnacked && !insideSackGap)
+                            ? Math.Clamp(srttForCooldown * 1.10, 20.0, 100.0)
+                            : fastCooldownMs;
                         long refTs = info.LastFastRetransmitTs > 0 ? info.LastFastRetransmitTs : info.SentAtTs;
-                        if (refTs > 0 && Stopwatch.GetElapsedTime(refTs, nowTs).TotalMilliseconds >= fastCooldownMs)
+                        if (refTs > 0 && Stopwatch.GetElapsedTime(refTs, nowTs).TotalMilliseconds >= effCooldownMs)
                         {
                             if (info.TryPin(out _))
                             {
@@ -3232,6 +4193,8 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                             Interlocked.Increment(ref _totalRetransmissions);
                             Interlocked.Increment(ref _totalFastRetransmits);
                             RecordLossObserved();
+                            if (!lane.IsControlLane)
+                                _congestionController.OnPacketLost(info.Seq, nowTs);
                             Interlocked.Add(ref _totalWireBytesSent, info.Length + UdpIpOverheadBytes);
                             if (!lane.IsControlLane)
                                 Interlocked.Add(ref _retransmitDebitBytes, info.Length);
@@ -3266,35 +4229,39 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
 
         if (!lane.IsControlLane)
         {
-            double estBps = Volatile.Read(ref _estimatedDeliveryBps);
-            double srttMs = Volatile.Read(ref _srttMs);
-            bool congested = (srttMs >= 20.0 && inflightCount >= 40) ||
-                             Volatile.Read(ref _rtoContiguousRun) >= 2 ||
-                             (estBps > 0.0 && estBps < 4_200_000.0);
-            if (congested || srttMs >= 20.0)
-                Volatile.Write(ref _hasRtoInLossEpisode, 1);
-
-            long prevBackoffTs = Interlocked.Read(ref _lastRtoBackoffTs);
-            if (prevBackoffTs == 0 || Stopwatch.GetElapsedTime(prevBackoffTs, nowTs).TotalMilliseconds >= 60.0)
+            bool preserveNonCongestive = SupportsAdaptiveLossTransport && _congestionController.IsNonCongestiveLossEnvironment;
+            if (!preserveNonCongestive)
             {
-                Interlocked.Exchange(ref _lastRtoBackoffTs, nowTs);
-                int curRtoCount = Volatile.Read(ref _rtoInLossEpisodeCount);
-                int rtoCount = (congested || srttMs >= 20.0 || curRtoCount == 0)
-                    ? Interlocked.Increment(ref _rtoInLossEpisodeCount)
-                    : curRtoCount;
-                if (rtoCount >= 3 && congested)
-                {
-                    double nextScale = Math.Max(0.30, Volatile.Read(ref _rtoBackoffScale) * 0.70);
-                    Volatile.Write(ref _rtoBackoffScale, nextScale);
-                }
+                double estBps = Volatile.Read(ref _estimatedDeliveryBps);
+                double srttMs = Volatile.Read(ref _srttMs);
+                bool congested = (srttMs >= 20.0 && inflightCount >= 40) ||
+                                 Volatile.Read(ref _rtoContiguousRun) >= 2 ||
+                                 (estBps > 0.0 && estBps < 4_200_000.0);
+                if (congested || srttMs >= 20.0)
+                    Volatile.Write(ref _hasRtoInLossEpisode, 1);
 
-                double curPeak = Volatile.Read(ref _peakHealthyDeliveryBps);
-                if (curPeak > 0.0 && (congested || rtoCount >= 2))
+                long prevBackoffTs = Interlocked.Read(ref _lastRtoBackoffTs);
+                if (prevBackoffTs == 0 || Stopwatch.GetElapsedTime(prevBackoffTs, nowTs).TotalMilliseconds >= 60.0)
                 {
-                    double targetCap = estBps > 0.0 ? Math.Max(LossyPaceBytesPerSec, estBps) : LossyPaceBytesPerSec;
-                    double factor = rtoCount >= 3 ? 0.75 : 0.85;
-                    double decayed = Math.Max(LossyPaceBytesPerSec, Math.Min(curPeak * factor, targetCap));
-                    Volatile.Write(ref _peakHealthyDeliveryBps, decayed);
+                    Interlocked.Exchange(ref _lastRtoBackoffTs, nowTs);
+                    int curRtoCount = Volatile.Read(ref _rtoInLossEpisodeCount);
+                    int rtoCount = (congested || srttMs >= 20.0 || curRtoCount == 0)
+                        ? Interlocked.Increment(ref _rtoInLossEpisodeCount)
+                        : curRtoCount;
+                    if (rtoCount >= 3 && congested)
+                    {
+                        double nextScale = Math.Max(0.30, Volatile.Read(ref _rtoBackoffScale) * 0.70);
+                        Volatile.Write(ref _rtoBackoffScale, nextScale);
+                    }
+
+                    double curPeak = Volatile.Read(ref _peakHealthyDeliveryBps);
+                    if (curPeak > 0.0 && (congested || rtoCount >= 2))
+                    {
+                        double targetCap = estBps > 0.0 ? Math.Max(LossyPaceBytesPerSec, estBps) : LossyPaceBytesPerSec;
+                        double factor = rtoCount >= 3 ? 0.75 : 0.85;
+                        double decayed = Math.Max(LossyPaceBytesPerSec, Math.Min(curPeak * factor, targetCap));
+                        Volatile.Write(ref _peakHealthyDeliveryBps, decayed);
+                    }
                 }
             }
         }
@@ -3316,6 +4283,8 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                 Interlocked.Increment(ref _totalRetransmissions);
                 Interlocked.Increment(ref _totalRtoTimeouts);
                 RecordLossObserved();
+                if (!lane.IsControlLane)
+                    _congestionController.OnPacketLost(info.Seq, nowTs);
                 LastRtoDiagnostic = $"Lane={(lane.IsControlLane ? "Ctrl" : "Video")},Seq={info.Seq},AgeMs={rtoAgeMs:F1},RtoMs={pktRto},BaseRto={baseRto},Retries={retriesAfter},Inflight={inflightCount},HighAck={Volatile.Read(ref lane.HighestAckReceived)},NextSend={lane.NextSendSeq},DupAck={dupAcks},SentPkts={TotalPacketsSent}";
 
                 double secSinceContact = Stopwatch.GetElapsedTime(Volatile.Read(ref _lastPeerContactTs), nowTs).TotalSeconds;
@@ -3434,6 +4403,7 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
         try { _recvEpochCts.Cancel(); } catch { }
         _pacerTimer.Cancel();
         _rtoTimer.Cancel();
+        try { _pacerWakeEvent.Set(); } catch { }
         _videoPaceChannel.Writer.TryComplete();
         _videoLane.RecvChannel.Writer.TryComplete();
         _ctrlLane.RecvChannel.Writer.TryComplete();
@@ -3460,6 +4430,14 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
 
         while (_videoPaceChannel.Reader.TryRead(out var leftover))
             leftover.Unpin();
+        while (_fecParityQueue.TryDequeue(out var leftoverParity))
+        {
+            Interlocked.Decrement(ref _fecParityQueueCount);
+            leftoverParity.Unpin();
+        }
+        _fecEncoder.Dispose();
+        _fecDecoder.Dispose();
+        _pacerWakeEvent.Dispose();
 
         // Note: Do NOT dispose _videoLane.WriteLock, _ctrlLane.WriteLock, or _pathControlLock
         // (AvailableWaitHandle is never accessed so they hold zero OS handles).
@@ -3492,10 +4470,13 @@ internal sealed class ReliableUdpStream : Stream, IDualLaneTransport, IAudioData
                 if (info != null)
                 {
                     lane.Slots[i] = null;
+                    if (Interlocked.Exchange(ref info.CountedWireInflight, 0) == 1)
+                        lane.WireInFlightCount--;
                     info.Unpin();
                 }
             }
             lane.InFlightCount = 0;
+            lane.WireInFlightCount = 0;
         }
 
         lock (lane.RecvLock)

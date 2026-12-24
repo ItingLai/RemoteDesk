@@ -348,7 +348,9 @@ public sealed class AdaptiveResolutionController
     {
         if (s.SendQueueWaitMs >= 20f || s.SendQueuePending > 1) return false;
         if (s.InflightRatio >= 0.15f) return false;
-        if (s.UdpRawLossRatePercent > 2.0f || s.RetransmissionRatePercent > 2.5f) return false;
+        bool fecAbsorbedLoss = s.RetransmissionRatePercent <= 2.0f && s.ArqFinalSuccessRatePercent >= 99.5f;
+        if (!fecAbsorbedLoss && s.UdpRawLossRatePercent > 2.0f) return false;
+        if (s.RetransmissionRatePercent > 2.5f) return false;
         if (s.RtoTimeoutsDelta > 0 || s.FrameDropsDelta > 0) return false;
         if (s.EndToEndDelayMs >= 180f) return false;
         if (s.IsTransportConstrained) return false;

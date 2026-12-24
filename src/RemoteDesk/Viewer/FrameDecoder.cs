@@ -51,12 +51,18 @@ internal sealed unsafe class FrameDecoder : IDisposable
     private uint _drawVersion;
     private const int MaxTrackedDrawDirtyRects = 32;
     private const int MaxTrackedDrawMoveRects = 16;
+    private const int MaxTrackedD3DDirtyBoxes = 24;
     private const int MaxStagedDrawDirtyBytes = 2 * 1024 * 1024;
     private readonly Rectangle[] _pendingDrawDirtyRects = new Rectangle[MaxTrackedDrawDirtyRects];
     private readonly MoveRectangle[] _pendingDrawMoveRects = new MoveRectangle[MaxTrackedDrawMoveRects];
+    private readonly Rectangle[] _pendingD3DDirtyRects = new Rectangle[MaxTrackedD3DDirtyBoxes];
     private int _pendingDrawDirtyCount;
     private int _pendingDrawMoveCount;
+    private int _pendingD3DDirtyCount;
     private bool _drawFullDirty = true;
+    private bool _d3dFullDirty = true;
+    private uint _d3dUploadedBaseVersion;
+    private readonly D3D11ZeroCopyPresenter _zeroCopyPresenter = new();
 
     // FullFrame 單圖塊 O(1) POH 交換緩衝區（零 8.29MB 拷貝）
     private readonly object _decodeStagingLock = new();
@@ -83,6 +89,8 @@ internal sealed unsafe class FrameDecoder : IDisposable
     private int _height;
     private int _disposed;
     private uint _canvasVersion;
+    private uint _cpuBufferFrameVersion;
+    private uint _gpuLatestFrameVersion;
     private uint _streamConfigVersion;
     private bool _hasValidBaseline;
     private int _decodeFailureCount;
@@ -91,6 +99,8 @@ internal sealed unsafe class FrameDecoder : IDisposable
     private uint _highestAcceptedFrameSeq;
     private uint _minAcceptedFrameSeqOnReconnect;
     private bool _enforceMinFrameSeq;
+    private uint _minEpochSkipSeq;
+    private bool _enforceEpochSkipSeq;
     private uint _reconnectBaselineConfigVersion;
     private bool _awaitingPostRecoveryConfig;
     private long _rejectedStalePathFrames;
@@ -106,6 +116,25 @@ internal sealed unsafe class FrameDecoder : IDisposable
     public float LastDecodeDurationMs => Volatile.Read(ref _lastDecodeDurationMs);
     public bool IsPathReconnecting { get { lock (_renderLock) return _isPathReconnecting; } }
     public long RejectedStalePathFrames => Interlocked.Read(ref _rejectedStalePathFrames);
+    internal D3D11ZeroCopyPresenter ZeroCopyPresenter => _zeroCopyPresenter;
+    internal uint CpuBufferFrameVersion { get { lock (_renderLock) return _cpuBufferFrameVersion; } }
+    internal uint GpuLatestFrameVersion { get { lock (_renderLock) return _gpuLatestFrameVersion; } }
+    internal int LastD3D11UploadBoxCountForTest { get; private set; }
+    internal long LastD3D11UploadByteCountForTest { get; private set; }
+
+    public void ApplyFrameEpochSkip(uint minValidFrameSeq, uint newKeyframeSeq)
+    {
+        lock (_renderLock)
+        {
+            uint floor = Math.Max(minValidFrameSeq, newKeyframeSeq);
+            if (!_enforceEpochSkipSeq || unchecked((int)(floor - _minEpochSkipSeq)) > 0)
+            {
+                _minEpochSkipSeq = floor;
+            }
+            _enforceEpochSkipSeq = true;
+            _hasValidBaseline = false;
+        }
+    }
 
     public void BeginPathReconnection()
     {
@@ -245,10 +274,15 @@ internal sealed unsafe class FrameDecoder : IDisposable
             _width = width;
             _height = height;
             _canvasVersion = 0;
+            _cpuBufferFrameVersion = 0;
+            _gpuLatestFrameVersion = 0;
             _hasValidBaseline = false;
             _drawFullDirty = true;
             _pendingDrawDirtyCount = 0;
             _pendingDrawMoveCount = 0;
+            _d3dFullDirty = true;
+            _pendingD3DDirtyCount = 0;
+            _d3dUploadedBaseVersion = 0;
             _buffer = newBuffer;
             _bufPtr = newPtr;
             _bitmap = newBitmap;
@@ -322,6 +356,7 @@ internal sealed unsafe class FrameDecoder : IDisposable
 
                 if (_isPathReconnecting
                     || (_enforceMinFrameSeq && sequence < _minAcceptedFrameSeqOnReconnect)
+                    || (_enforceEpochSkipSeq && unchecked((int)(sequence - _minEpochSkipSeq)) < 0)
                     || (_awaitingPostRecoveryConfig && (!hasConfigVer || packetConfigVersion <= _reconnectBaselineConfigVersion)))
                 {
                     Interlocked.Increment(ref _rejectedStalePathFrames);
@@ -510,6 +545,7 @@ internal sealed unsafe class FrameDecoder : IDisposable
 
                 if (_isPathReconnecting
                     || (_enforceMinFrameSeq && sequence < _minAcceptedFrameSeqOnReconnect)
+                    || (_enforceEpochSkipSeq && unchecked((int)(sequence - _minEpochSkipSeq)) < 0)
                     || (_awaitingPostRecoveryConfig && (!hasConfigVer || packetConfigVersion <= _reconnectBaselineConfigVersion)))
                 {
                     Interlocked.Increment(ref _rejectedStalePathFrames);
@@ -549,9 +585,16 @@ internal sealed unsafe class FrameDecoder : IDisposable
                     _drawFullDirty = true;
                     _pendingDrawDirtyCount = 0;
                     _pendingDrawMoveCount = 0;
+                    _d3dFullDirty = true;
+                    _pendingD3DDirtyCount = 0;
                 }
                 else
                 {
+                    if (frameType != FrameType.FullFrame)
+                    {
+                        EnsureCpuBufferSyncedLocked();
+                    }
+
                     if (moveRects != null && moveRects.Count > 0)
                     {
                         if (!ApplyMoveRectangles(moveRects))
@@ -593,9 +636,13 @@ internal sealed unsafe class FrameDecoder : IDisposable
                         _drawFullDirty = true;
                         _pendingDrawDirtyCount = 0;
                         _pendingDrawMoveCount = 0;
+                        _d3dFullDirty = true;
+                        _pendingD3DDirtyCount = 0;
                     }
                     else if (moveRects != null && moveRects.Count > 0)
                     {
+                        _d3dFullDirty = true;
+                        _pendingD3DDirtyCount = 0;
                         if (!_drawFullDirty
                             && _pendingDrawMoveCount == 0
                             && _pendingDrawDirtyCount == 0
@@ -619,38 +666,81 @@ internal sealed unsafe class FrameDecoder : IDisposable
                             _pendingDrawMoveCount = 0;
                         }
                     }
-                    else if (!_drawFullDirty && tileCount > 0)
+                    else
                     {
-                        if (_pendingDrawDirtyCount + tileCount > MaxTrackedDrawDirtyRects)
+                        if (!_drawFullDirty && tileCount > 0)
                         {
-                            _drawFullDirty = true;
-                            _pendingDrawDirtyCount = 0;
-                            _pendingDrawMoveCount = 0;
-                        }
-                        else
-                        {
-                            long pendingArea = 0;
-                            for (int k = 0; k < _pendingDrawDirtyCount; k++)
-                                pendingArea += (long)_pendingDrawDirtyRects[k].Width * _pendingDrawDirtyRects[k].Height;
-                            for (int i = 0; i < tileCount; i++)
-                            {
-                                var dt = decoded![i];
-                                if (dt.Buffer == null || !TryValidateTileBounds(dt.X, dt.Y, dt.W, dt.H, _width, _height, out _)) continue;
-                                var rect = new Rectangle(dt.X, dt.Y, dt.W, dt.H);
-                                _pendingDrawDirtyRects[_pendingDrawDirtyCount++] = rect;
-                                pendingArea += (long)rect.Width * rect.Height;
-                            }
-                            if (pendingArea > ((long)_width * _height) / 2)
+                            if (_pendingDrawDirtyCount + tileCount > MaxTrackedDrawDirtyRects)
                             {
                                 _drawFullDirty = true;
                                 _pendingDrawDirtyCount = 0;
                                 _pendingDrawMoveCount = 0;
+                            }
+                            else
+                            {
+                                long pendingArea = 0;
+                                for (int k = 0; k < _pendingDrawDirtyCount; k++)
+                                    pendingArea += (long)_pendingDrawDirtyRects[k].Width * _pendingDrawDirtyRects[k].Height;
+                                for (int i = 0; i < tileCount; i++)
+                                {
+                                    var dt = decoded![i];
+                                    if (dt.Buffer == null || !TryValidateTileBounds(dt.X, dt.Y, dt.W, dt.H, _width, _height, out _)) continue;
+                                    var rect = new Rectangle(dt.X, dt.Y, dt.W, dt.H);
+                                    _pendingDrawDirtyRects[_pendingDrawDirtyCount++] = rect;
+                                    pendingArea += (long)rect.Width * rect.Height;
+                                }
+                                if (pendingArea > ((long)_width * _height) / 2)
+                                {
+                                    _drawFullDirty = true;
+                                    _pendingDrawDirtyCount = 0;
+                                    _pendingDrawMoveCount = 0;
+                                }
+                            }
+                        }
+
+                        if (!_d3dFullDirty && tileCount > 0)
+                        {
+                            if (_pendingD3DDirtyCount + tileCount <= MaxTrackedD3DDirtyBoxes)
+                            {
+                                for (int i = 0; i < tileCount; i++)
+                                {
+                                    var dt = decoded![i];
+                                    if (dt.Buffer == null || !TryValidateTileBounds(dt.X, dt.Y, dt.W, dt.H, _width, _height, out _)) continue;
+                                    _pendingD3DDirtyRects[_pendingD3DDirtyCount++] = new Rectangle(dt.X, dt.Y, dt.W, dt.H);
+                                }
+                            }
+                            else
+                            {
+                                Rectangle union = Rectangle.Empty;
+                                for (int k = 0; k < _pendingD3DDirtyCount; k++)
+                                    union = union.IsEmpty ? _pendingD3DDirtyRects[k] : Rectangle.Union(union, _pendingD3DDirtyRects[k]);
+                                for (int i = 0; i < tileCount; i++)
+                                {
+                                    var dt = decoded![i];
+                                    if (dt.Buffer == null || !TryValidateTileBounds(dt.X, dt.Y, dt.W, dt.H, _width, _height, out _)) continue;
+                                    var tileRect = new Rectangle(dt.X, dt.Y, dt.W, dt.H);
+                                    union = union.IsEmpty ? tileRect : Rectangle.Union(union, tileRect);
+                                }
+                                if (union.IsEmpty || (long)union.Width * union.Height > ((long)_width * _height * 70) / 100)
+                                {
+                                    _d3dFullDirty = true;
+                                    _pendingD3DDirtyCount = 0;
+                                }
+                                else
+                                {
+                                    _pendingD3DDirtyRects[0] = union;
+                                    _pendingD3DDirtyCount = 1;
+                                }
                             }
                         }
                     }
                 }
 
                 _canvasVersion = frameVersion;
+                if (frameType == FrameType.FullFrame || tileCount > 0 || (moveRects != null && moveRects.Count > 0))
+                {
+                    _cpuBufferFrameVersion = frameVersion;
+                }
                 if (sequence > _highestAcceptedFrameSeq)
                 {
                     _highestAcceptedFrameSeq = sequence;
@@ -722,6 +812,10 @@ internal sealed unsafe class FrameDecoder : IDisposable
         else if (meta.Enc == TileEncoding.Lz4)
         {
             DecodeLz4TileToBuffer(meta.W, meta.H, data, targetBuffer);
+        }
+        else if (meta.Enc == TileEncoding.Lz4Delta)
+        {
+            FastScreenTileCodec.DecompressTile(data, targetBuffer, meta.W, meta.H);
         }
         else
         {
@@ -796,6 +890,7 @@ internal sealed unsafe class FrameDecoder : IDisposable
 
                 if (_isPathReconnecting
                     || (_enforceMinFrameSeq && sequence < _minAcceptedFrameSeqOnReconnect)
+                    || (_enforceEpochSkipSeq && unchecked((int)(sequence - _minEpochSkipSeq)) < 0)
                     || (_awaitingPostRecoveryConfig && (!hasConfigVer || packetConfigVersion <= _reconnectBaselineConfigVersion)))
                 {
                     Interlocked.Increment(ref _rejectedStalePathFrames);
@@ -836,6 +931,7 @@ internal sealed unsafe class FrameDecoder : IDisposable
             }
 
             bool produced = false;
+            bool producedGpuOnly = false;
             lock (_codecLock)
             {
                 if (Volatile.Read(ref _disposed) != 0)
@@ -861,21 +957,31 @@ internal sealed unsafe class FrameDecoder : IDisposable
                     return Rectangle.Empty;
                 }
 
-                if (_codecStagingBitmap == null
-                    || _codecStagingBuf == null
-                    || _codecStagingBuf.Length < bufferBytes
-                    || _codecStagingW != frameW
-                    || _codecStagingH != frameH)
+                bool canSkipCpuAlloc = _zeroCopyPresenter.IsCanvasAttached;
+                byte* stagingPtr = null;
+                if (!canSkipCpuAlloc)
                 {
-                    _codecStagingBitmap?.Dispose();
-                    _codecStagingBuf = GC.AllocateUninitializedArray<byte>(bufferBytes, pinned: true);
-                    _codecStagingPtr = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_codecStagingBuf));
-                    _codecStagingBitmap = new Bitmap(frameW, frameH, checked(frameW * 4), PixelFormat.Format32bppRgb, (IntPtr)_codecStagingPtr);
-                    _codecStagingW = frameW;
-                    _codecStagingH = frameH;
+                    if (_codecStagingBitmap == null
+                        || _codecStagingBuf == null
+                        || _codecStagingBuf.Length < bufferBytes
+                        || _codecStagingW != frameW
+                        || _codecStagingH != frameH)
+                    {
+                        _codecStagingBitmap?.Dispose();
+                        _codecStagingBuf = GC.AllocateUninitializedArray<byte>(bufferBytes, pinned: true);
+                        _codecStagingPtr = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_codecStagingBuf));
+                        _codecStagingBitmap = new Bitmap(frameW, frameH, checked(frameW * 4), PixelFormat.Format32bppRgb, (IntPtr)_codecStagingPtr);
+                        _codecStagingW = frameW;
+                        _codecStagingH = frameH;
+                    }
+                    stagingPtr = _codecStagingPtr;
+                }
+                else
+                {
+                    stagingPtr = _codecStagingPtr;
                 }
 
-                if (!_videoDecoder.DecodeFrameToBgra(payload, _codecStagingPtr, frameW * 4, frameW, frameH, out produced))
+                if (!_videoDecoder.DecodeFrameToOutput(payload, _zeroCopyPresenter, frameVersion, stagingPtr, frameW * 4, frameW, frameH, out produced, out producedGpuOnly))
                 {
                     Interlocked.Increment(ref _decodeFailureCount);
                     status = FrameDecodeStatus.Failed;
@@ -892,6 +998,7 @@ internal sealed unsafe class FrameDecoder : IDisposable
                             if (Volatile.Read(ref _disposed) == 0
                                 && !_isPathReconnecting
                                 && !(_enforceMinFrameSeq && sequence < _minAcceptedFrameSeqOnReconnect)
+                                && !(_enforceEpochSkipSeq && unchecked((int)(sequence - _minEpochSkipSeq)) < 0)
                                 && !(_awaitingPostRecoveryConfig && (!hasConfigVer || packetConfigVersion <= _reconnectBaselineConfigVersion))
                                 && _streamConfigVersion == pendingConfigVersion)
                             {
@@ -917,6 +1024,7 @@ internal sealed unsafe class FrameDecoder : IDisposable
                     }
                     if (_isPathReconnecting
                         || (_enforceMinFrameSeq && sequence < _minAcceptedFrameSeqOnReconnect)
+                        || (_enforceEpochSkipSeq && unchecked((int)(sequence - _minEpochSkipSeq)) < 0)
                         || (_awaitingPostRecoveryConfig && (!hasConfigVer || packetConfigVersion <= _reconnectBaselineConfigVersion)))
                     {
                         Interlocked.Increment(ref _rejectedStalePathFrames);
@@ -929,16 +1037,47 @@ internal sealed unsafe class FrameDecoder : IDisposable
                         return Rectangle.Empty;
                     }
 
-                    (_buffer, _codecStagingBuf) = (_codecStagingBuf, _buffer);
-                    byte* tmpCodecPtr = _bufPtr;
-                    _bufPtr = _codecStagingPtr;
-                    _codecStagingPtr = tmpCodecPtr;
-                    (_bitmap, _codecStagingBitmap) = (_codecStagingBitmap, _bitmap);
-                    _codecStagingW = _width;
-                    _codecStagingH = _height;
-                    _drawFullDirty = true;
-                    _pendingDrawDirtyCount = 0;
-                    _pendingDrawMoveCount = 0;
+                    if (producedGpuOnly)
+                    {
+                        _gpuLatestFrameVersion = frameVersion;
+                        _drawFullDirty = true;
+                        _pendingDrawDirtyCount = 0;
+                        _pendingDrawMoveCount = 0;
+                        _d3dFullDirty = true;
+                        _pendingD3DDirtyCount = 0;
+                    }
+                    else
+                    {
+                        if (_codecStagingBuf == null || _codecStagingPtr == null)
+                        {
+                            // Fallback if presenter detached mid-frame without preallocated staging
+                            _codecStagingBitmap?.Dispose();
+                            _codecStagingBuf = GC.AllocateUninitializedArray<byte>(bufferBytes, pinned: true);
+                            _codecStagingPtr = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_codecStagingBuf));
+                            _codecStagingBitmap = new Bitmap(frameW, frameH, checked(frameW * 4), PixelFormat.Format32bppRgb, (IntPtr)_codecStagingPtr);
+                            _codecStagingW = frameW;
+                            _codecStagingH = frameH;
+                            if (!_videoDecoder.DecodeFrameToOutput(payload, null, frameVersion, _codecStagingPtr, frameW * 4, frameW, frameH, out _, out _))
+                            {
+                                status = FrameDecodeStatus.Failed;
+                                return Rectangle.Empty;
+                            }
+                        }
+
+                        (_buffer, _codecStagingBuf) = (_codecStagingBuf, _buffer);
+                        byte* tmpCodecPtr = _bufPtr;
+                        _bufPtr = _codecStagingPtr;
+                        _codecStagingPtr = tmpCodecPtr;
+                        (_bitmap, _codecStagingBitmap) = (_codecStagingBitmap, _bitmap);
+                        _codecStagingW = _width;
+                        _codecStagingH = _height;
+                        _cpuBufferFrameVersion = frameVersion;
+                        _drawFullDirty = true;
+                        _pendingDrawDirtyCount = 0;
+                        _pendingDrawMoveCount = 0;
+                        _d3dFullDirty = true;
+                        _pendingD3DDirtyCount = 0;
+                    }
 
                     _canvasVersion = frameVersion;
                     if (sequence > _highestAcceptedFrameSeq)
@@ -1306,6 +1445,26 @@ internal sealed unsafe class FrameDecoder : IDisposable
             throw new InvalidDataException($"LZ4 區塊長度不符: 預期 {expectedBytes} bytes，實際 {decompressed} bytes");
     }
 
+    private void EnsureCpuBufferSyncedLocked()
+    {
+        if (unchecked((int)(_gpuLatestFrameVersion - _cpuBufferFrameVersion)) > 0
+            && _bufPtr != null
+            && _width > 0
+            && _height > 0)
+        {
+            if (_zeroCopyPresenter.TryReadbackLatestToCpu(_bufPtr, _width * 4, _width, _height, out uint readbackVer))
+            {
+                if (unchecked((int)(readbackVer - _cpuBufferFrameVersion)) > 0)
+                    _cpuBufferFrameVersion = readbackVer;
+                _drawFullDirty = true;
+                _pendingDrawDirtyCount = 0;
+                _pendingDrawMoveCount = 0;
+                _d3dFullDirty = true;
+                _pendingD3DDirtyCount = 0;
+            }
+        }
+    }
+
     internal bool TryUploadLatestFrameToD3D11(ID3D11DeviceContext ctx, ID3D11Texture2D dstTex, ref uint lastVersion, out int width, out int height)
     {
         lock (_renderLock)
@@ -1315,10 +1474,40 @@ internal sealed unsafe class FrameDecoder : IDisposable
             if (Volatile.Read(ref _disposed) != 0 || _bufPtr == null || _width <= 0 || _height <= 0)
                 return false;
 
+            EnsureCpuBufferSyncedLocked();
+
             if (_canvasVersion != lastVersion || lastVersion == 0)
             {
-                ctx.UpdateSubresource(dstTex, 0, new Box(0, 0, 0, _width, _height, 1), (IntPtr)_bufPtr, (uint)(_width * 4), 0);
+                if (_d3dFullDirty || lastVersion == 0 || lastVersion != _d3dUploadedBaseVersion || _pendingD3DDirtyCount == 0)
+                {
+                    ctx.UpdateSubresource(dstTex, 0, new Box(0, 0, 0, _width, _height, 1), (IntPtr)_bufPtr, (uint)(_width * 4), 0);
+                    LastD3D11UploadBoxCountForTest = 1;
+                    LastD3D11UploadByteCountForTest = (long)_width * _height * 4;
+                }
+                else
+                {
+                    uint rowPitch = (uint)(_width * 4);
+                    long totalBytes = 0;
+                    for (int i = 0; i < _pendingD3DDirtyCount; i++)
+                    {
+                        var r = _pendingD3DDirtyRects[i];
+                        IntPtr srcPtr = (IntPtr)(_bufPtr + (long)r.Y * rowPitch + (long)r.X * 4);
+                        ctx.UpdateSubresource(dstTex, 0, new Box(r.Left, r.Top, 0, r.Right, r.Bottom, 1), srcPtr, rowPitch, 0);
+                        totalBytes += (long)r.Width * r.Height * 4;
+                    }
+                    LastD3D11UploadBoxCountForTest = _pendingD3DDirtyCount;
+                    LastD3D11UploadByteCountForTest = totalBytes;
+                }
+
                 lastVersion = _canvasVersion;
+                _d3dUploadedBaseVersion = _canvasVersion;
+                _d3dFullDirty = false;
+                _pendingD3DDirtyCount = 0;
+            }
+            else
+            {
+                LastD3D11UploadBoxCountForTest = 0;
+                LastD3D11UploadByteCountForTest = 0;
             }
             return true;
         }
@@ -1358,6 +1547,8 @@ internal sealed unsafe class FrameDecoder : IDisposable
                     h = 0;
                     return false;
                 }
+
+                EnsureCpuBufferSyncedLocked();
 
                 w = _width;
                 h = _height;
@@ -1710,6 +1901,7 @@ internal sealed unsafe class FrameDecoder : IDisposable
         lock (_renderLock)
         {
             if (_bitmap == null || _width <= 0 || _height <= 0) return null;
+            EnsureCpuBufferSyncedLocked();
             var thumb = new Bitmap(thumbWidth, thumbHeight, PixelFormat.Format32bppRgb);
             using var g = Graphics.FromImage(thumb);
             g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
@@ -1730,6 +1922,7 @@ internal sealed unsafe class FrameDecoder : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _zeroCopyPresenter.Dispose();
         lock (_renderLock)
         {
             Cleanup();

@@ -34,6 +34,7 @@ internal enum HostMsg : byte
     StreamTelemetry = 0x0D,
     VideoCodecFrame = 0x0E,
     AudioPacket = 0x0F,
+    FrameEpochSkip = 0x10,
 }
 
 /// <summary>檢視端 → 主機訊息。</summary>
@@ -90,6 +91,11 @@ internal enum ProtocolCapabilities : uint
     VideoHevc = 1 << 4,
     TileLz4 = 1 << 5,
     AudioOpus = 1 << 6,
+    UdpFec = 1 << 7,
+    AdaptiveLossTransport = 1 << 8,
+    FastNackAndFrameBoundary = 1 << 9,
+    HybridSharpTiles = 1 << 10,
+    ColorBt709Synced = 1 << 11,
 }
 
 [Flags]
@@ -118,7 +124,7 @@ internal enum FrameAckRejectReason : byte
     UnknownFrameAck = 5,
 }
 
-internal enum TileEncoding : byte { Jpeg = 0, Deflate = 1, JpegDownscaled2x = 2, Lz4 = 3 }
+internal enum TileEncoding : byte { Jpeg = 0, Deflate = 1, JpegDownscaled2x = 2, Lz4 = 3, Lz4Delta = 4 }
 
 internal enum VideoCodecKind : byte
 {
@@ -424,6 +430,12 @@ internal static class MessageCodec
     public static byte[] FrameAck(uint frameSeq) =>
         new PacketWriter((byte)ViewerMsg.FrameAck, 5).U32(frameSeq).ToArray();
 
+    public static byte[] FrameEpochSkip(uint minValidFrameSeq, uint newKeyframeSeq) =>
+        new PacketWriter((byte)HostMsg.FrameEpochSkip, 9).U32(minValidFrameSeq).U32(newKeyframeSeq).ToArray();
+
+    public static (uint MinValidFrameSeq, uint NewKeyframeSeq) ReadFrameEpochSkip(ref PacketReader r) =>
+        (r.U32(), r.U32());
+
     public static byte[] StreamTelemetry(HostStreamTelemetry t) =>
         new PacketWriter((byte)HostMsg.StreamTelemetry, 256)
             .U32(t.ConfigVersion)
@@ -714,6 +726,12 @@ internal static class MessageCodec
     public static (IMemoryOwner<byte> Owner, int Length) FrameAckRent(uint frameSeq)
     {
         var w = PacketWriter.Rent((byte)ViewerMsg.FrameAck, 8).U32(frameSeq);
+        return (w.DetachOwner(out int len), len);
+    }
+
+    public static (IMemoryOwner<byte> Owner, int Length) FrameEpochSkipRent(uint minValidFrameSeq, uint newKeyframeSeq)
+    {
+        var w = PacketWriter.Rent((byte)HostMsg.FrameEpochSkip, 12).U32(minValidFrameSeq).U32(newKeyframeSeq);
         return (w.DetachOwner(out int len), len);
     }
 

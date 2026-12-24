@@ -665,7 +665,7 @@ internal sealed class SettingsForm : Form
         pnlAccount.Controls.AddRange(new Control[] { _lblDeviceId, _lblDeviceName, _lblFingerprint, btnRegenerate, lblAccountMode });
 
         // 7. About Panel (關於本機)
-        string appVer = typeof(SettingsForm).Assembly.GetName().Version?.ToString(3) ?? "2.2.0";
+        string appVer = typeof(SettingsForm).Assembly.GetName().Version?.ToString(3) ?? "2.2.1";
         var pnlAbout = CreateContentPanel("About This Device (關於本機)");
         var lblAppVersion = new Label
         {

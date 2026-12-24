@@ -1464,11 +1464,11 @@ internal sealed class P2PPathMonitor : IAsyncDisposable, IDisposable
         new()
         {
             CheckTimeoutMs = timeoutMs,
-            PacingIntervalMs = _context.BaseConnectivityOptions?.PacingIntervalMs ?? 15,
-            MaxAttemptsPerPair = maxAttempts,
-            RetryIntervalsMs = new[] { 80, 160, 260, 400 },
-            SelectionGraceWindowMs = 45,
-            NominationTimeoutMs = Math.Min(1000, Math.Max(350, timeoutMs / 2)),
+            PacingIntervalMs = _context.BaseConnectivityOptions?.PacingIntervalMs ?? 5,
+            MaxAttemptsPerPair = Math.Max(maxAttempts, 5),
+            RetryIntervalsMs = new[] { 25, 50, 120, 250, 400 },
+            SelectionGraceWindowMs = 30,
+            NominationTimeoutMs = Math.Min(900, Math.Max(300, timeoutMs / 2)),
             MaxCandidateAgeSeconds = 600,
             AllowRestrictedPortPredictionFallback = false,
             ForceRole = forceControllingRole ? IceRole.Controlling : null,

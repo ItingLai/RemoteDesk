@@ -672,57 +672,554 @@ public class UiComponentTests
     [Fact]
     public void MainForm_ConnectingBanner_HasAnimationAndCancelButton()
     {
-        using var form = new MainForm();
-        form.Show();
-        Application.DoEvents();
-
-        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
-        var pnlConnectingBanner = (Panel)form.GetType().GetField("_pnlConnectingBanner", flags)!.GetValue(form)!;
-        var connectingSpinner = (Control)form.GetType().GetField("_connectingSpinner", flags)!.GetValue(form)!;
-        var lblConnectingText = (Label)form.GetType().GetField("_lblConnectingText", flags)!.GetValue(form)!;
-        var btnCancelConnect = (Button)form.GetType().GetField("_btnCancelConnect", flags)!.GetValue(form)!;
-        var connectingTimer = (System.Windows.Forms.Timer)form.GetType().GetField("_connectingTimer", flags)!.GetValue(form)!;
-
-        Assert.NotNull(pnlConnectingBanner);
-        Assert.NotNull(connectingSpinner);
-        Assert.NotNull(lblConnectingText);
-        Assert.NotNull(btnCancelConnect);
-        Assert.Equal(DockStyle.Top, pnlConnectingBanner.Dock);
-        Assert.False(pnlConnectingBanner.Visible);
-
-        // Start connecting animation
-        var startMethod = form.GetType().GetMethod("StartConnectingAnimation", flags)!;
-        var stopMethod = form.GetType().GetMethod("StopConnectingAnimation", flags)!;
-
-        startMethod.Invoke(form, new object[] { "123456789" });
-        var inputRemoteAddress = (RemoteAddressInput)form.GetType().GetField("_inputRemoteAddress", flags)!.GetValue(form)!;
-        inputRemoteAddress.IsLoading = true;
-        Application.DoEvents();
-
-        Assert.True(pnlConnectingBanner.Visible, "Connecting banner must be visible during connection");
-        Assert.True(connectingTimer.Enabled, "Connecting animation timer must be running");
-        Assert.Contains("123 456 789", lblConnectingText.Text);
-
-        using (var connectingBmp = new Bitmap(form.Width, form.Height))
+        RunOnSta(() =>
         {
-            form.DrawToBitmap(connectingBmp, new Rectangle(0, 0, form.Width, form.Height));
-            connectingBmp.Save("main_form_connecting_rendered.png");
+            using var form = new MainForm();
+            form.Show();
+            Application.DoEvents();
+
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            // Verify inline _pnlConnectingBanner has been completely removed in favor of popup ConnectingDialog
+            Assert.Null(form.GetType().GetField("_pnlConnectingBanner", flags));
+
+            // Trigger DoConnect with a remote 9-digit ID so IsSelfTarget does not block it;
+            // ViewerSession enters LAN discovery (1.5s) with ConnectingDialog visible and animating.
+            var doConnect = form.GetType().GetMethod("DoConnect", flags)!;
+            doConnect.Invoke(form, new object[] { "555666777" });
+
+            ConnectingDialog? dlg = null;
+            var deadline = DateTime.UtcNow.AddSeconds(3);
+            while (DateTime.UtcNow < deadline)
+            {
+                Application.DoEvents();
+                dlg = form.ConnectingDialogForTest;
+                if (dlg != null && dlg.Visible) break;
+                Thread.Sleep(15);
+            }
+
+            Assert.NotNull(dlg);
+            Assert.True(dlg!.Visible, "ConnectingDialog must pop up and be visible during connection");
+            Assert.Same(form, dlg.Owner);
+            Assert.Contains(dlg, form.OwnedForms);
+            Assert.Contains(dlg, Application.OpenForms.Cast<Form>());
+            Assert.Equal(FormBorderStyle.None, dlg.FormBorderStyle);
+            Assert.False(dlg.ShowInTaskbar);
+
+            Assert.Equal("連線中", dlg.TitleText);
+            Assert.Equal("555 666 777", dlg.TargetText);
+            Assert.Contains(dlg.Controls.OfType<Label>(), l => l.Text == "連線中");
+
+            // Verify zero native ProgressBar inside ConnectingDialog
+            static IEnumerable<Control> CollectAll(Control root)
+            {
+                foreach (Control c in root.Controls)
+                {
+                    yield return c;
+                    foreach (var child in CollectAll(c)) yield return child;
+                }
+            }
+            Assert.Empty(CollectAll(dlg).OfType<ProgressBar>());
+
+            // Verify custom-painted rotating spinner animates and paints cleanly
+            Assert.True(dlg.Spinner.IsAnimating);
+            float initialAngle = dlg.Spinner.CurrentAngle;
+            dlg.Spinner.AdvanceAnimationStepForTest();
+            Assert.NotEqual(initialAngle, dlg.Spinner.CurrentAngle);
+
+            using (var dlgBmp = new Bitmap(dlg.Width, dlg.Height))
+            {
+                dlg.DrawToBitmap(dlgBmp, new Rectangle(0, 0, dlg.Width, dlg.Height));
+                dlgBmp.Save("connecting_dialog_rendered.png");
+            }
+
+            // Clicking "取消連線" cancels CTS and closes/disposes ConnectingDialog
+            var cts = (CancellationTokenSource?)form.GetType().GetField("_connectingCts", flags)!.GetValue(form);
+            Assert.NotNull(cts);
+            dlg.CancelButtonControl.PerformClick();
+            Assert.True(cts!.IsCancellationRequested, "Clicking 取消連線 must cancel the connection CTS");
+
+            var closeDeadline = DateTime.UtcNow.AddSeconds(3);
+            while (DateTime.UtcNow < closeDeadline)
+            {
+                Application.DoEvents();
+                if (form.ConnectingDialogForTest == null && dlg.IsDisposed) break;
+                Thread.Sleep(15);
+            }
+
+            Assert.Null(form.ConnectingDialogForTest);
+            Assert.True(dlg.IsDisposed, "ConnectingDialog must be closed and disposed after cancellation");
+        });
+    }
+
+    [Fact]
+    public void ConnectingDialog_EscapeKey_CancelsAndClosesCleanly()
+    {
+        RunOnSta(() =>
+        {
+            using var dlg = new ConnectingDialog("123456789", "正在探索區網主機…");
+            Assert.Equal(FormBorderStyle.None, dlg.FormBorderStyle);
+            Assert.True(dlg.ShowInTaskbar);
+            Assert.Equal("連線中", dlg.TitleText);
+            Assert.Equal("123 456 789", dlg.TargetText);
+            Assert.Equal("正在探索區網主機…", dlg.PhaseText);
+
+            dlg.Show();
+            Application.DoEvents();
+
+            Assert.True(dlg.Spinner.IsAnimating);
+            float a0 = dlg.Spinner.CurrentAngle;
+            dlg.Spinner.AdvanceAnimationStepForTest();
+            float a1 = dlg.Spinner.CurrentAngle;
+            Assert.NotEqual(a0, a1);
+
+            dlg.UpdatePhase("正在建立 P2P 直接通道…");
+            Assert.Equal("正在建立 P2P 直接通道…", dlg.PhaseText);
+
+            bool cancelFired = false;
+            dlg.CancelRequested += () => cancelFired = true;
+
+            var processDialogKey = typeof(Form).GetMethod("ProcessDialogKey", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            bool handled = (bool)processDialogKey.Invoke(dlg, new object[] { Keys.Escape })!;
+            Assert.True(handled);
+            Assert.True(cancelFired);
+            Assert.True(dlg.IsCancelRequested);
+            Assert.Equal("正在取消連線…", dlg.PhaseText);
+            Assert.False(dlg.CancelButtonControl.Enabled);
+
+            dlg.CloseAndDispose();
+            Assert.True(dlg.IsDisposed);
+            Assert.False(dlg.Spinner.IsAnimating);
+        });
+    }
+
+    [Fact]
+    public void MainForm_DoConnect_DoubleSubmitGuard_And_NonOverlappingPasswordPrompt()
+    {
+        RunOnSta(() =>
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "RemoteDesk_ConnectUiTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                int port = GetFreeTcpPort();
+                var hostCfg = new HostConfig
+                {
+                    DeviceId = "555111222",
+                    DeviceName = "PwdHostTest",
+                    TcpPort = port,
+                    HostEnabled = true,
+                    AllowInteractive = true,
+                    UnattendedAccessEnabled = true
+                };
+                var salt = System.Security.Cryptography.RandomNumberGenerator.GetBytes(16);
+                hostCfg.PasswordSalt = Convert.ToBase64String(salt);
+                hostCfg.PasswordIterations = 1000;
+                hostCfg.PasswordVerifier = Convert.ToBase64String(Crypto.DerivePasswordKey("Secret!123", salt, 1000));
+
+                using var hostDiscovery = new LanDiscovery("555111222", port: GetFreeUdpPort());
+                var pendingConfirmUi = new PendingAccessHostUi();
+                using var server = new HostServer(hostCfg, hostDiscovery, pendingConfirmUi);
+                server.Start();
+
+                using var viewerIdentity = DeviceIdentity.LoadOrCreate(tempDir, "999111222", "Viewer-UI-Test");
+                var stubHandler = new StubSignalingHandler(id =>
+                {
+                    var payload = System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        success = true,
+                        deviceId = "555111222",
+                        deviceName = "PwdHostTest",
+                        publicKey = viewerIdentity.PublicKeyBase64,
+                        publicIp = "203.0.113.10",
+                        tcpPort = port,
+                        localIps = new[] { "127.0.0.1" },
+                        onlineStatus = true,
+                        lastSeen = DateTime.UtcNow
+                    });
+                    return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    {
+                        Content = new System.Net.Http.StringContent(payload, System.Text.Encoding.UTF8, "application/json")
+                    };
+                });
+                using var http = new System.Net.Http.HttpClient(stubHandler);
+                using var stubSignaling = new SignalingClient("http://localhost", viewerIdentity, http);
+
+                using var form = new MainForm();
+                var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                var mainHostCfg = (HostConfig)form.GetType().GetField("_hostConfig", flags)!.GetValue(form)!;
+                mainHostCfg.DeviceId = "999111222";
+                var mainViewerCfg = (ViewerConfig)form.GetType().GetField("_viewerConfig", flags)!.GetValue(form)!;
+                mainViewerCfg.ViewerId = "999111222";
+                mainViewerCfg.SavedPasswords.Clear();
+
+                form.Show();
+                Application.DoEvents();
+                form.SetSignalingClientForTest(stubSignaling);
+
+                var doConnect = form.GetType().GetMethod("DoConnect", flags)!;
+                doConnect.Invoke(form, new object[] { "555111222" });
+                // Second immediate invocation must be blocked by _isConnecting re-entrancy guard
+                doConnect.Invoke(form, new object[] { "555111222" });
+
+                var firstDialog = form.ConnectingDialogForTest;
+                Assert.NotNull(firstDialog);
+                Assert.True(firstDialog!.Visible);
+
+                ConnectPasswordDialog? pwdDlg = null;
+                var pwdDeadline = DateTime.UtcNow.AddSeconds(6);
+                while (DateTime.UtcNow < pwdDeadline)
+                {
+                    Application.DoEvents();
+                    pwdDlg = Application.OpenForms.OfType<ConnectPasswordDialog>().FirstOrDefault();
+                    if (pwdDlg != null && pwdDlg.Visible) break;
+                    Thread.Sleep(15);
+                }
+
+                Assert.True(pwdDlg != null, $"Expected ConnectPasswordDialog to appear; status notice was: {form.LastStatusNoticeForTest ?? "<none>"}");
+                Assert.True(pwdDlg!.Visible);
+                // Non-overlap invariant: ConnectingDialog must be hidden while ConnectPasswordDialog is shown
+                Assert.False(firstDialog.Visible, "ConnectingDialog must be hidden when ConnectPasswordDialog is displayed");
+
+                // Submit the correct password; ConnectPasswordDialog must hide/close before ConnectingDialog re-appears
+                var pwdInput = pwdDlg.Controls.OfType<DarkPasswordInput>().First();
+                pwdInput.Password = "Secret!123";
+                var btnConnect = pwdDlg.Controls.OfType<Button>().First(b => b.Text == "連線");
+                btnConnect.PerformClick();
+
+                var doneDeadline = DateTime.UtcNow.AddSeconds(6);
+                while (DateTime.UtcNow < doneDeadline)
+                {
+                    Application.DoEvents();
+                    var currentSession = form.GetType().GetField("_currentSession", flags)!.GetValue(form);
+                    if (currentSession != null && form.ConnectingDialogForTest == null) break;
+                    Thread.Sleep(15);
+                }
+
+                pendingConfirmUi.Release();
+                Assert.NotNull(form.GetType().GetField("_currentSession", flags)!.GetValue(form));
+                Assert.Null(form.ConnectingDialogForTest);
+                Assert.True(firstDialog.IsDisposed);
+                Assert.Empty(Application.OpenForms.OfType<ConnectPasswordDialog>());
+
+                // Cleanly disconnect active session before disposing MainForm
+                var closeTab = form.GetType().GetMethod("CloseSessionTab", flags)!;
+                var curr = form.GetType().GetField("_currentSession", flags)!.GetValue(form);
+                if (curr != null) closeTab.Invoke(form, new[] { curr });
+                form.SetSignalingClientForTest(null);
+                Application.DoEvents();
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, true); } catch { }
+            }
+        });
+    }
+
+    [Fact]
+    public void ViewerForm_ReconnectingAndReconnected_ShowsAndClosesConnectingDialog_WithoutMessageBox()
+    {
+        RunOnSta(() =>
+        {
+            var cfg = new ViewerConfig { ViewerId = "888111222" };
+            using var discovery = new LanDiscovery("888111222", port: GetFreeUdpPort());
+            using var session = new ViewerSession("127.0.0.1:21119", cfg, discovery);
+            using var form = new ViewerForm(session);
+            form.Show();
+            Application.DoEvents();
+
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            var onReconnecting = form.GetType().GetMethod("OnSessionReconnecting", flags)!;
+            var closeReconnecting = form.GetType().GetMethod("CloseReconnectingDialog", flags)!;
+            var dlgField = form.GetType().GetField("_reconnectingDialog", flags)!;
+
+            onReconnecting.Invoke(form, new object[] { 1, 3, "暫時性網路中斷" });
+            Application.DoEvents();
+
+            var dlg = (ConnectingDialog?)dlgField.GetValue(form);
+            Assert.NotNull(dlg);
+            Assert.True(dlg!.Visible);
+            Assert.Equal("連線中", dlg.TitleText);
+            Assert.Contains("1/3", dlg.PhaseText);
+
+            closeReconnecting.Invoke(form, null);
+            Application.DoEvents();
+            Assert.Null(dlgField.GetValue(form));
+            Assert.True(dlg.IsDisposed);
+        });
+    }
+
+    [Fact]
+    public void ConnectingFlow_ZeroNativeOsDialogsOrWaitCursor_StaticAndRuntimeAudit()
+    {
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../.."));
+        string[] auditedFiles =
+        {
+            Path.Combine(repoRoot, "src", "RemoteDesk", "Controls", "ConnectingDialog.cs"),
+            Path.Combine(repoRoot, "src", "RemoteDesk", "Controls", "DarkCards.cs"),
+            Path.Combine(repoRoot, "src", "RemoteDesk", "MainForm.cs"),
+            Path.Combine(repoRoot, "src", "RemoteDesk", "Viewer", "ViewerForm.cs"),
+            Path.Combine(repoRoot, "src", "RemoteDesk", "Program.cs")
+        };
+
+        foreach (string path in auditedFiles)
+        {
+            Assert.True(File.Exists(path), $"Expected audited source file: {path}");
+            string src = File.ReadAllText(path);
+            // Strip line and block comments so comment explanations don't trigger false positives
+            string codeOnly = System.Text.RegularExpressions.Regex.Replace(src, @"//.*?$|/\*.*?\*/", "",
+                System.Text.RegularExpressions.RegexOptions.Multiline | System.Text.RegularExpressions.RegexOptions.Singleline);
+
+            Assert.DoesNotContain("MessageBox.", codeOnly);
+            Assert.DoesNotContain("TaskDialog", codeOnly);
+            Assert.DoesNotContain("ProgressBar", codeOnly);
+            Assert.DoesNotContain("Cursors.WaitCursor", codeOnly);
         }
 
-        // Test cancel button aborts connection
-        var cts = new System.Threading.CancellationTokenSource();
-        form.GetType().GetField("_connectingCts", flags)!.SetValue(form, cts);
+        RunOnSta(() =>
+        {
+            using var input = new RemoteAddressInput();
+            input.IsLoading = true;
+            var actionBtn = input.Controls.Cast<Control>().First(c => c.GetType().Name == "ConnectActionButton");
+            Assert.NotEqual(Cursors.WaitCursor, actionBtn.Cursor);
+            Assert.NotEqual(Cursors.WaitCursor, input.Cursor);
+        });
+    }
 
-        var onClickMethod = typeof(Control).GetMethod("OnClick", flags);
-        onClickMethod?.Invoke(btnCancelConnect, new object[] { EventArgs.Empty });
-        Assert.True(cts.IsCancellationRequested, "Clicking cancel button must cancel the connection CTS");
+    [Fact]
+    public void MainForm_PostConnectReconnecting_CancelClosesDialogAndSession_WhenConnectingCtsIsNull()
+    {
+        RunOnSta(() =>
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "RemoteDesk_ReconnectCancel_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                int port = GetFreeTcpPort();
+                var hostCfg = new HostConfig
+                {
+                    DeviceId = "555222333",
+                    DeviceName = "ReconnectHost",
+                    TcpPort = port,
+                    HostEnabled = true,
+                    AllowInteractive = false,
+                    UnattendedAccessEnabled = true
+                };
+                var salt = System.Security.Cryptography.RandomNumberGenerator.GetBytes(16);
+                hostCfg.PasswordSalt = Convert.ToBase64String(salt);
+                hostCfg.PasswordIterations = 1000;
+                hostCfg.PasswordVerifier = Convert.ToBase64String(Crypto.DerivePasswordKey("Reconnect!1", salt, 1000));
 
-        // Stop connecting animation
-        stopMethod.Invoke(form, null);
-        Application.DoEvents();
+                using var hostDiscovery = new LanDiscovery("555222333", port: GetFreeUdpPort());
+                using var server = new HostServer(hostCfg, hostDiscovery, new DummyUi());
+                server.Start();
 
-        Assert.False(pnlConnectingBanner.Visible, "Connecting banner must be hidden when stopped");
-        Assert.False(connectingTimer.Enabled, "Animation timer must be stopped");
+                using var viewerIdentity = DeviceIdentity.LoadOrCreate(tempDir, "999222333", "Viewer-Reconnect-Test");
+                var stubHandler = new StubSignalingHandler(_ =>
+                {
+                    var payload = System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        success = true,
+                        deviceId = "555222333",
+                        deviceName = "ReconnectHost",
+                        publicKey = viewerIdentity.PublicKeyBase64,
+                        publicIp = "203.0.113.10",
+                        tcpPort = port,
+                        localIps = new[] { "127.0.0.1" },
+                        onlineStatus = true,
+                        lastSeen = DateTime.UtcNow
+                    });
+                    return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    {
+                        Content = new System.Net.Http.StringContent(payload, System.Text.Encoding.UTF8, "application/json")
+                    };
+                });
+                using var http = new System.Net.Http.HttpClient(stubHandler);
+                using var stubSignaling = new SignalingClient("http://localhost", viewerIdentity, http);
+
+                using var form = new MainForm();
+                var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                var mainHostCfg = (HostConfig)form.GetType().GetField("_hostConfig", flags)!.GetValue(form)!;
+                mainHostCfg.DeviceId = "999222333";
+                var mainViewerCfg = (ViewerConfig)form.GetType().GetField("_viewerConfig", flags)!.GetValue(form)!;
+                mainViewerCfg.ViewerId = "999222333";
+                mainViewerCfg.RememberPassword("555222333", "Reconnect!1");
+
+                form.Show();
+                Application.DoEvents();
+                form.SetSignalingClientForTest(stubSignaling);
+
+                var doConnect = form.GetType().GetMethod("DoConnect", flags)!;
+                doConnect.Invoke(form, new object[] { "555222333" });
+
+                var connectDeadline = DateTime.UtcNow.AddSeconds(6);
+                while (DateTime.UtcNow < connectDeadline)
+                {
+                    Application.DoEvents();
+                    if (form.GetType().GetField("_currentSession", flags)!.GetValue(form) != null &&
+                        form.ConnectingDialogForTest == null)
+                    {
+                        break;
+                    }
+                    Thread.Sleep(15);
+                }
+
+                var currentTab = form.GetType().GetField("_currentSession", flags)!.GetValue(form);
+                Assert.NotNull(currentTab);
+                Assert.Null(form.GetType().GetField("_connectingCts", flags)!.GetValue(form));
+                Assert.Null(form.ConnectingDialogForTest);
+
+                // Trigger unexpected transport drop (without clean HostMsg.Disconnect) to enter ViewerSession.Reconnecting
+                var tabSession = (ViewerSession)currentTab!.GetType().GetProperty("Session")!.GetValue(currentTab)!;
+                tabSession.ReconnectBaseDelayMs = 3000;
+                var triggerLoss = typeof(ViewerSession).GetMethod("TriggerConnectionLoss", flags)!;
+                triggerLoss.Invoke(tabSession, new object?[] { "模擬網路中斷", null });
+
+                ConnectingDialog? reconnectDlg = null;
+                var reconnectDeadline = DateTime.UtcNow.AddSeconds(6);
+                while (DateTime.UtcNow < reconnectDeadline)
+                {
+                    Application.DoEvents();
+                    reconnectDlg = form.ConnectingDialogForTest;
+                    if (reconnectDlg != null && reconnectDlg.Visible) break;
+                    Thread.Sleep(15);
+                }
+
+                Assert.NotNull(reconnectDlg);
+                Assert.True(reconnectDlg!.Visible);
+                Assert.Contains("重連", reconnectDlg.PhaseText);
+                Assert.Null(form.GetType().GetField("_connectingCts", flags)!.GetValue(form));
+
+                // Clicking "取消連線" while _connectingCts is null must cancel reconnect, close dialog, and close session tab
+                reconnectDlg.CancelButtonControl.PerformClick();
+                var cancelWaitDeadline = DateTime.UtcNow.AddSeconds(2);
+                while (DateTime.UtcNow < cancelWaitDeadline)
+                {
+                    Application.DoEvents();
+                    if (!tabSession.IsReconnecting) break;
+                    Thread.Sleep(10);
+                }
+
+                Assert.Null(form.ConnectingDialogForTest);
+                Assert.True(reconnectDlg.IsDisposed);
+                Assert.Null(form.GetType().GetField("_currentSession", flags)!.GetValue(form));
+                Assert.False(tabSession.IsReconnecting);
+
+                form.SetSignalingClientForTest(null);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, true); } catch { }
+            }
+        });
+    }
+
+    [Fact]
+    public void MainForm_DoConnect_TimeoutWhilePasswordPromptOpen_ClosesOrphanedPasswordDialog()
+    {
+        RunOnSta(() =>
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "RemoteDesk_PwdTimeout_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                int port = GetFreeTcpPort();
+                var hostCfg = new HostConfig
+                {
+                    DeviceId = "555333444",
+                    DeviceName = "TimeoutPwdHost",
+                    TcpPort = port,
+                    HostEnabled = true,
+                    AllowInteractive = true,
+                    UnattendedAccessEnabled = true
+                };
+                var salt = System.Security.Cryptography.RandomNumberGenerator.GetBytes(16);
+                hostCfg.PasswordSalt = Convert.ToBase64String(salt);
+                hostCfg.PasswordIterations = 1000;
+                hostCfg.PasswordVerifier = Convert.ToBase64String(Crypto.DerivePasswordKey("TimeoutPwd!1", salt, 1000));
+
+                using var hostDiscovery = new LanDiscovery("555333444", port: GetFreeUdpPort());
+                var pendingConfirmUi = new PendingAccessHostUi();
+                using var server = new HostServer(hostCfg, hostDiscovery, pendingConfirmUi);
+                server.Start();
+
+                using var viewerIdentity = DeviceIdentity.LoadOrCreate(tempDir, "999333444", "Viewer-Timeout-Test");
+                var stubHandler = new StubSignalingHandler(_ =>
+                {
+                    var payload = System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        success = true,
+                        deviceId = "555333444",
+                        deviceName = "TimeoutPwdHost",
+                        publicKey = viewerIdentity.PublicKeyBase64,
+                        publicIp = "203.0.113.10",
+                        tcpPort = port,
+                        localIps = new[] { "127.0.0.1" },
+                        onlineStatus = true,
+                        lastSeen = DateTime.UtcNow
+                    });
+                    return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    {
+                        Content = new System.Net.Http.StringContent(payload, System.Text.Encoding.UTF8, "application/json")
+                    };
+                });
+                using var http = new System.Net.Http.HttpClient(stubHandler);
+                using var stubSignaling = new SignalingClient("http://localhost", viewerIdentity, http);
+
+                using var form = new MainForm();
+                var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                var mainHostCfg = (HostConfig)form.GetType().GetField("_hostConfig", flags)!.GetValue(form)!;
+                mainHostCfg.DeviceId = "999333444";
+                var mainViewerCfg = (ViewerConfig)form.GetType().GetField("_viewerConfig", flags)!.GetValue(form)!;
+                mainViewerCfg.ViewerId = "999333444";
+                mainViewerCfg.SavedPasswords.Clear();
+
+                form.Show();
+                Application.DoEvents();
+                form.SetSignalingClientForTest(stubSignaling);
+
+                var doConnect = form.GetType().GetMethod("DoConnect", flags)!;
+                doConnect.Invoke(form, new object[] { "555333444" });
+
+                ConnectPasswordDialog? pwdDlg = null;
+                var pwdDeadline = DateTime.UtcNow.AddSeconds(6);
+                while (DateTime.UtcNow < pwdDeadline)
+                {
+                    Application.DoEvents();
+                    pwdDlg = Application.OpenForms.OfType<ConnectPasswordDialog>().FirstOrDefault();
+                    if (pwdDlg != null && pwdDlg.Visible) break;
+                    Thread.Sleep(15);
+                }
+
+                Assert.NotNull(pwdDlg);
+                Assert.True(pwdDlg!.Visible);
+
+                // Simulate connection timeout / CTS cancellation while non-modal ConnectPasswordDialog is open
+                var cts = (CancellationTokenSource?)form.GetType().GetField("_connectingCts", flags)!.GetValue(form);
+                Assert.NotNull(cts);
+                cts!.Cancel();
+
+                var doneDeadline = DateTime.UtcNow.AddSeconds(5);
+                while (DateTime.UtcNow < doneDeadline)
+                {
+                    Application.DoEvents();
+                    bool isConnecting = (bool)form.GetType().GetField("_isConnecting", flags)!.GetValue(form)!;
+                    if (!isConnecting && pwdDlg.IsDisposed) break;
+                    Thread.Sleep(15);
+                }
+
+                pendingConfirmUi.Release();
+                Assert.True(pwdDlg.IsDisposed, "Orphaned ConnectPasswordDialog must be closed and disposed on connect timeout/failure");
+                Assert.Empty(Application.OpenForms.OfType<ConnectPasswordDialog>());
+                Assert.Null(form.ConnectingDialogForTest);
+                Assert.False((bool)form.GetType().GetField("_isConnecting", flags)!.GetValue(form)!);
+
+                form.SetSignalingClientForTest(null);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, true); } catch { }
+            }
+        });
     }
 
     [Fact]
@@ -1569,7 +2066,7 @@ public class UiComponentTests
         string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../.."));
         string ver = RemoteDesk.Installer.InstallerEngine.AppVersion;
 
-        Assert.Equal("2.2.0", ver);
+        Assert.Equal("2.2.1", ver);
         Assert.Matches(@"^\d+\.\d+\.\d+$", ver);
         Assert.Equal(ver, typeof(MainForm).Assembly.GetName().Version?.ToString(3));
         Assert.Equal(ver, typeof(RemoteDesk.Installer.InstallerEngine).Assembly.GetName().Version?.ToString(3));
@@ -1584,6 +2081,54 @@ public class UiComponentTests
         string installerManifest = File.ReadAllText(Path.Combine(repoRoot, "src", "RemoteDesk.Installer", "app.manifest"));
         Assert.Contains($"<assemblyIdentity version=\"{expectedManifestVer}\" name=\"RemoteDesk.app\"/>", appManifest);
         Assert.Contains($"<assemblyIdentity version=\"{expectedManifestVer}\" name=\"RemoteDesk.app\"/>", installerManifest);
+    }
+
+    [Fact]
+    public void MainForm_TopStatusNoticeAndBanners_StrictlySingleLineConciseAndNeverWrap()
+    {
+        string offline = MainForm.FormatConnectFailureNotice(
+            new InvalidOperationException("目標裝置 185782761 目前處於離線狀態。\n請確認對方電腦已開啟 RemoteDesk 並連上網際網路。"));
+        Assert.DoesNotContain("\n", offline);
+        Assert.DoesNotContain("\r", offline);
+        Assert.True(offline.Length <= 24, $"Expected concise notice, got: {offline}");
+
+        string p2p = MainForm.FormatConnectFailureNotice(
+            new InvalidOperationException("無法建立外網 P2P 直連穿透（原因：HolePunchTimeout，重試輪數：3，詳情：long technical details...）。"));
+        Assert.DoesNotContain("\n", p2p);
+        Assert.True(p2p.Length <= 24, $"Expected concise P2P notice, got: {p2p}");
+
+        RunOnSta(() =>
+        {
+            using var form = new MainForm();
+            form.Show();
+            Application.DoEvents();
+
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            // 確認舊版頂部 _pnlStatusNotice 橫幅已移除，改以與 ConnectingDialog 一致的置中自訂彈窗呈現
+            Assert.Null(form.GetType().GetField("_pnlStatusNotice", flags));
+
+            var showNotice = form.GetType().GetMethod("ShowStatusNotice", flags)!;
+            showNotice.Invoke(form, new object?[] { offline, true, "連線失敗", "full detail" });
+            Application.DoEvents();
+
+            var noticeDlg = form.NoticeDialogForTest;
+            Assert.NotNull(noticeDlg);
+            Assert.True(noticeDlg!.Visible);
+            Assert.Equal("連線失敗", noticeDlg.TitleText);
+            Assert.Equal(offline, noticeDlg.MessageText);
+            Assert.Same(form, noticeDlg.Owner);
+
+            noticeDlg.OkButtonControl.PerformClick();
+            Application.DoEvents();
+            Assert.Null(form.NoticeDialogForTest);
+
+            var lblIncoming = (Label)form.GetType().GetField("_lblIncomingBannerText", flags)!.GetValue(form)!;
+            var lblToolbar = (Label)form.GetType().GetField("_lblSessionToolbarInfo", flags)!.GetValue(form)!;
+            Assert.False(lblIncoming.AutoSize);
+            Assert.True(lblIncoming.AutoEllipsis);
+            Assert.False(lblToolbar.AutoSize);
+            Assert.True(lblToolbar.AutoEllipsis);
+        });
     }
 
     [Fact]
@@ -1930,5 +2475,74 @@ public class UiComponentTests
         public void SessionStarted(HostSession session) { }
         public void SessionEnded(HostSession session) { }
         public void SetClipboardText(string text) { }
+    }
+
+    private sealed class PendingAccessHostUi : IHostUi
+    {
+        private readonly TaskCompletionSource<AccessConfirmationResult> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Release() => _tcs.TrySetResult(new AccessConfirmationResult(false, false));
+
+        public Task<bool> ConfirmAccessAsync(string viewerName, string viewerId, string address, string code, CancellationToken ct) =>
+            Task.FromResult(false);
+
+        public Task<AccessConfirmationResult> ConfirmAccessExtendedAsync(
+            string viewerName, string viewerId, string address, string code, string fingerprint, bool keyMismatch, CancellationToken ct)
+        {
+            var reg = ct.Register(() => _tcs.TrySetResult(new AccessConfirmationResult(false, false)));
+            return _tcs.Task.ContinueWith(t =>
+            {
+                reg.Dispose();
+                return t.Result;
+            }, TaskScheduler.Default);
+        }
+
+        public void SessionStarted(HostSession session) { }
+        public void SessionEnded(HostSession session) { }
+        public void SetClipboardText(string text) { }
+    }
+
+    private static void RunOnSta(Action action)
+    {
+        Exception? captured = null;
+        var thread = new Thread(() =>
+        {
+            SynchronizationContext? prevCtx = SynchronizationContext.Current;
+            using var wfCtx = new WindowsFormsSynchronizationContext();
+            SynchronizationContext.SetSynchronizationContext(wfCtx);
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                captured = ex;
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(prevCtx);
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.IsBackground = true;
+        thread.Start();
+        thread.Join();
+        if (captured != null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(captured).Throw();
+        }
+    }
+
+    private static int GetFreeTcpPort()
+    {
+        using var l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        l.Start();
+        return ((System.Net.IPEndPoint)l.LocalEndpoint).Port;
+    }
+
+    private static int GetFreeUdpPort()
+    {
+        using var u = new System.Net.Sockets.UdpClient(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
+        return ((System.Net.IPEndPoint)u.Client.LocalEndPoint!).Port;
     }
 }

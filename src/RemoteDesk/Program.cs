@@ -1,4 +1,5 @@
 using RemoteDesk.Common;
+using RemoteDesk.Controls;
 using RemoteDesk.Host;
 using RemoteDesk.Native;
 using RemoteDesk.Net;
@@ -151,16 +152,15 @@ internal static class Program
             bool activated = SingleInstanceGuard.NotifyExistingInstance(profile, initialHostCfg.DeviceId);
             if (!activated)
             {
-                MessageBox.Show(
-                    $"RemoteDesk 已在執行中（裝置 ID：{AppConfig.FormatId(initialHostCfg.DeviceId)}）。\n為避免重複註冊與工作階段競爭，同一裝置 ID 僅允許一個主程式實例。",
+                DarkNoticeDialog.Show(
+                    null,
                     "RemoteDesk 已在執行",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Information);
+                    $"RemoteDesk 已在執行中（裝置 ID：{AppConfig.FormatId(initialHostCfg.DeviceId)}）。\n為避免重複註冊與工作階段競爭，同一裝置 ID 僅允許一個主程式實例。");
             }
             return 0;
         }
 
-        string appVersion = typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "2.2.0";
+        string appVersion = typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "2.2.1";
         Log.Info($"[Startup] 已取得單一主程式實例鎖 (Version={appVersion}, Headless={isHeadless}, Profile={profile ?? "default"}, DeviceId={initialHostCfg.DeviceId}, Mutex={singleInstance.MutexName})。");
 
         if (isHeadless)

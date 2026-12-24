@@ -368,7 +368,12 @@ internal sealed class HostServer : IDisposable
 
             var (secChannel, clientHello) = await SecureChannel.ServerHandshakeAsync(stream, ch =>
             {
-                ProtocolCapabilities hostCaps = ProtocolCapabilities.FrameSeqAck;
+                ProtocolCapabilities hostCaps = ProtocolCapabilities.FrameSeqAck
+                    | ProtocolCapabilities.UdpFec
+                    | ProtocolCapabilities.AdaptiveLossTransport
+                    | ProtocolCapabilities.FastNackAndFrameBoundary
+                    | ProtocolCapabilities.HybridSharpTiles
+                    | ProtocolCapabilities.ColorBt709Synced;
                 if (_config.AllowAudio)
                     hostCaps |= ProtocolCapabilities.AudioOpus;
                 return new ServerHello(

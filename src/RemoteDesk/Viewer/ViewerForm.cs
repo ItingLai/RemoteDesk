@@ -49,6 +49,8 @@ internal sealed class ViewerForm : Form
     private int _quality;
     private int _fps;
     private bool _lossless;
+    private ConnectingDialog? _reconnectingDialog;
+    private bool _closingByUser;
 
     internal int SelectedQuality => _quality;
     internal int SelectedMaxFps => _fps;
@@ -159,7 +161,11 @@ internal sealed class ViewerForm : Form
 
         // 中斷連線
         _btnDisconnect = new ToolStripButton("結束連線") { ForeColor = Color.LightPink };
-        _btnDisconnect.Click += (_, _) => Close();
+        _btnDisconnect.Click += (_, _) =>
+        {
+            _closingByUser = true;
+            Close();
+        };
 
         _toolbar.Items.AddRange(new ToolStripItem[]
         {
@@ -221,10 +227,16 @@ internal sealed class ViewerForm : Form
         _session.ClipboardReceived += OnSessionClipboardReceived;
         _session.RttUpdated += ms => SafeUiInvoke(() => UpdateLatencyFromRtt(ms));
         _session.AudioStateChanged += _ => SafeUiInvoke(UpdateAudioButtonState);
+        _session.Reconnecting += (attempt, maxAttempts, reason) => SafeUiInvoke(() => OnSessionReconnecting(attempt, maxAttempts, reason));
+        _session.Reconnected += () => SafeUiInvoke(CloseReconnectingDialog);
         _session.Disconnected += reason => SafeUiInvoke(() =>
         {
-            MessageBox.Show(this, $"連線已結束: {reason}", "RemoteDesk", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            Close();
+            CloseReconnectingDialog();
+            if (!_closingByUser && !IsDisposed)
+            {
+                DarkNoticeDialog.Show(this, "RemoteDesk", $"連線已結束: {reason}");
+                Close();
+            }
         });
 
         // 6. 安裝鍵盤攔截器 (原生鍵盤傳遞)
@@ -595,8 +607,47 @@ internal sealed class ViewerForm : Form
         _session.SendKey(0, 0, KeyFlags.Up);
     }
 
+    private void OnSessionReconnecting(int attempt, int maxAttempts, string reason)
+    {
+        if (IsDisposed || Disposing || _closingByUser) return;
+        string targetDisplay = string.IsNullOrWhiteSpace(_session.HostDeviceName)
+            ? AppConfig.FormatId(_session.HostDeviceId)
+            : $"{_session.HostDeviceName} ({AppConfig.FormatId(_session.HostDeviceId)})";
+        string phase = $"連線中斷，正在嘗試第 {attempt}/{maxAttempts} 次重連…";
+
+        if (_reconnectingDialog == null || _reconnectingDialog.IsDisposed)
+        {
+            _reconnectingDialog = new ConnectingDialog(targetDisplay, phase);
+            _reconnectingDialog.CancelRequested += () =>
+            {
+                _closingByUser = true;
+                CloseReconnectingDialog();
+                try { _session.Dispose(); } catch { }
+                if (!IsDisposed) Close();
+            };
+            _reconnectingDialog.Show(this);
+        }
+        else
+        {
+            _reconnectingDialog.UpdatePhase(phase);
+            if (!_reconnectingDialog.Visible)
+            {
+                _reconnectingDialog.Show(this);
+            }
+        }
+    }
+
+    private void CloseReconnectingDialog()
+    {
+        var dlg = _reconnectingDialog;
+        _reconnectingDialog = null;
+        dlg?.CloseAndDispose();
+    }
+
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        _closingByUser = true;
+        CloseReconnectingDialog();
         TrySaveThumbnail();
         _keyboardHook?.Dispose();
         _keyboardHook = null;
@@ -609,6 +660,8 @@ internal sealed class ViewerForm : Form
     {
         if (disposing)
         {
+            _closingByUser = true;
+            CloseReconnectingDialog();
             _audioPopup.Dispose();
             _keyboardHook?.Dispose();
             _keyboardHook = null;
